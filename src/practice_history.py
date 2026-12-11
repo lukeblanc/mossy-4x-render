@@ -336,7 +336,9 @@ def sync_history(data_dir, journal_path, *, transport=None):
             review.update(generated_at_utc=now, sync_interval_seconds=3600, new_transactions=cursor - previous)
             try:
                 from src.cohort_scoreboard import build_scoreboard
-                review["adaptive_scoreboard"] = build_scoreboard(journal_path, trades, now)
+                # Retain exact decimal strings in memory as well as on disk. The
+                # research digest compares this object with the JSON it reads back.
+                review["adaptive_scoreboard"] = json.loads(_json(build_scoreboard(journal_path, trades, now)))
             except Exception:
                 # Optional observer: never break the ledger refresh or change trading.
                 review["adaptive_scoreboard"] = {"status": "UNAVAILABLE", "as_of_utc": now}
