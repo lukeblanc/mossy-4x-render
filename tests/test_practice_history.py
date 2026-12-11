@@ -184,6 +184,18 @@ def test_failed_sync_preserves_previous_cursor_and_report(tmp_path, env, failure
     assert json.loads((folder / "review.json").read_text())["last_transaction_id"] == "4"
 
 
+def test_matched_scoreboard_keeps_research_snapshot_identical(tmp_path, env, monkeypatch):
+    from src import cohort_scoreboard
+    monkeypatch.setattr(cohort_scoreboard, "build_scoreboard", lambda *_: {
+        "status": "MATCHED", "broker": {"net_aud": Decimal("-0.00120")}})
+    review = sync_history(tmp_path, tmp_path / "journal", transport=transport_for(history(), []))
+    archive = next(tmp_path.rglob("history.sqlite"))
+    with sqlite3.connect(archive) as conn:
+        saved = json.loads(conn.execute("SELECT value FROM state WHERE key='review'").fetchone()[0])
+    assert saved == review
+    assert review["adaptive_scoreboard"]["broker"]["net_aud"] == "-0.00120"
+
+
 def test_existing_archive_is_read_only_and_reused(tmp_path, env):
     folder = tmp_path / "memory/oanda-practice" / hashlib.sha256(ACCOUNT.encode()).hexdigest()[:16]
     seed = folder / "history-8/trade_history.sqlite"
