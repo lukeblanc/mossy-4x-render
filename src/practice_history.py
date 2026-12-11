@@ -334,6 +334,12 @@ def sync_history(data_dir, journal_path, *, transport=None):
                 raise EvidenceError("summary-open-trade-count-mismatch")
             now = datetime.now(timezone.utc).isoformat()
             review.update(generated_at_utc=now, sync_interval_seconds=3600, new_transactions=cursor - previous)
+            try:
+                from src.cohort_scoreboard import build_scoreboard
+                review["adaptive_scoreboard"] = build_scoreboard(journal_path, trades, now)
+            except Exception:
+                # Optional observer: never break the ledger refresh or change trading.
+                review["adaptive_scoreboard"] = {"status": "UNAVAILABLE", "as_of_utc": now}
             # Store raw evidence, derived rows and cursor in the SAME SQLite transaction.
             with conn:
                 conn.executemany("INSERT OR IGNORE INTO transactions VALUES (?, ?)",
@@ -377,6 +383,8 @@ def run_once(data_dir, journal_path):
                   "generated_at_utc": review["generated_at_utc"],
                   "basis": "after-cost broker ledger; not adaptive learner input"}), flush=True)
         _refresh_research_digest(data_dir, journal_path, review)
+        if "adaptive_scoreboard" in review:
+            print("[ADAPTIVE-SCOREBOARD] " + _json(review["adaptive_scoreboard"]), flush=True)
         return review
     except Exception as exc:
         reason = str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
