@@ -83,6 +83,17 @@ def test_health_status_reports_halt_separately_from_scheduler_and_positions(
     assert broker.entry_halt_reason == reason
 
 
+@pytest.mark.parametrize("halt", [True, False, None])
+def test_drawdown_reporting_is_independent_of_broker_halt(monkeypatch, halt):
+    monkeypatch.setattr(main_mod, "_open_trades_state", lambda **kwargs: [])
+    monkeypatch.setattr(main_mod, "broker", SimpleNamespace(entry_halt_reason=None))
+    monkeypatch.setattr(main_mod, "risk", SimpleNamespace(
+        state=SimpleNamespace(max_drawdown_halt=halt)))
+    health = main_mod._health_status()
+    assert health["broker_entry_halted"] is False
+    assert health["drawdown_halted"] is halt
+
+
 def test_health_status_reads_halt_after_broker_snapshot(monkeypatch):
     class BrokerLatchingOnRead:
         entry_halt_reason = None
@@ -183,3 +194,4 @@ def test_heartbeat_includes_broker_halt_in_state_and_health_log(
     )
     assert "broker_entry_halted=True" in health_line
     assert f"broker_entry_halt_reason={reason}" in health_line
+    assert "drawdown_halted=" in health_line
