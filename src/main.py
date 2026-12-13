@@ -732,6 +732,7 @@ async def heartbeat() -> None:
         "last_broker_sync_age_sec": health["last_broker_sync_age_sec"],
         "broker_entry_halted": health["broker_entry_halted"],
         "broker_entry_halt_reason": health["broker_entry_halt_reason"],
+        "drawdown_halted": health.get("drawdown_halted"),
     })
     _log_private_demo_trade_handoff(
         open_snapshot, _utc_now(), broker_entry_halted=health["broker_entry_halted"]
@@ -761,7 +762,8 @@ async def heartbeat() -> None:
             f"open_trades_count={health['open_trades_count']} "
             f"last_broker_sync_age_sec={health['last_broker_sync_age_sec']} "
             f"broker_entry_halted={health['broker_entry_halted']} "
-            f"broker_entry_halt_reason={health['broker_entry_halt_reason']}"
+            f"broker_entry_halt_reason={health['broker_entry_halt_reason']} "
+            f"drawdown_halted={health.get('drawdown_halted')}"
         ),
     )
 
@@ -1261,6 +1263,7 @@ def _health_status(now_utc: datetime | None = None) -> Dict:
     entry_halt_reason = getattr(broker, "entry_halt_reason", None)
     if not isinstance(entry_halt_reason, str):
         entry_halt_reason = None
+    drawdown_halt = getattr(getattr(risk, "state", None), "max_drawdown_halt", None)
     return {
         "scheduler_alive": _scheduler_alive(),
         "last_cycle_age_sec": CYCLE_HEALTH.cycle_age_seconds(now),
@@ -1268,6 +1271,7 @@ def _health_status(now_utc: datetime | None = None) -> Dict:
         "last_broker_sync_age_sec": _age_seconds(_LAST_BROKER_SYNC_TS, now),
         "broker_entry_halted": bool(entry_halt_reason),
         "broker_entry_halt_reason": entry_halt_reason,
+        "drawdown_halted": drawdown_halt if isinstance(drawdown_halt, bool) else None,
     }
 
 
@@ -2207,6 +2211,26 @@ async def decision_cycle() -> None:
         watchdog.last_decision_ts = finished_utc
 
 
+def _start_demo_paper_lab() -> None:
+    """Optional read-only research. Never pass a broker, order callback or key."""
+    try:
+        from src.paper_lab import PAIRS, monitor
+        multiples = {
+            pair: (risk.sl_distance_from_atr(1.0, instrument=pair),
+                   risk.tp_distance_from_atr(1.0, instrument=pair))
+            for pair in PAIRS
+        }
+        threading.Thread(
+            target=monitor,
+            args=(journal.path.with_name("learning_observations.db"),
+                  DATA_DIR / "practice_quotes.sqlite", _runtime_revision(),
+                  configuration_fingerprint(config), multiples),
+            name="practice-paper-lab", daemon=True,
+        ).start()
+    except Exception as exc:
+        print(f"[PAPER-LAB] disabled error={type(exc).__name__}", flush=True)
+
+
 async def runner() -> None:
     global _SCHEDULER_REF
     _startup_checks()
@@ -2277,6 +2301,7 @@ async def runner() -> None:
             name="practice-quote-recorder",
             daemon=True,
         ).start()
+        _start_demo_paper_lab()
     await heartbeat()
     await decision_cycle()
     while True:
