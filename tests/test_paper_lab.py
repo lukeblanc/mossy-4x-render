@@ -112,3 +112,45 @@ def test_weekend_and_stale_bars_are_not_entries(tmp_path):
     result = lab.snapshot(observations, prices, "rev", "a"*64, MULTIPLES, MONDAY)
     assert result["AUD_USD"]["status"] == {"weekend": 1, "invalid": 1}
     assert result["AUD_USD"]["arms"]["reference"]["fills"] == 0
+
+
+@pytest.mark.parametrize("lag", [0.000001, 1, 60])
+@pytest.mark.parametrize("previously_session_blocked", [False, True])
+def test_historical_snapshot_ignores_later_observations(
+    tmp_path, lag, previously_session_blocked
+):
+    observations, prices = tmp_path / "ledger.db", tmp_path / "quotes.db"
+    ledger = DecisionObservationLedger(observations)
+    # Establish the schema without adding a qualifying signal.
+    assert ledger.append(record(MONDAY - timedelta(minutes=5), signal="HOLD"))
+    if previously_session_blocked:
+        assert ledger.append(record(stage="session"))
+    database(prices).close()
+    args = observations, prices, "rev", "a"*64, MULTIPLES
+    original = lab.snapshot(*args, MONDAY)
+    assert original["AUD_USD"]["signals"] == 0
+
+    assert ledger.append(record(lag=lag))
+    before = observations.read_bytes(), prices.read_bytes()
+    # A future eligible event must be absent, not counted as an invalid signal.
+    assert lab.snapshot(*args, MONDAY) == original
+    assert before == (observations.read_bytes(), prices.read_bytes())
+
+    observed = MONDAY + timedelta(seconds=lag)
+    current = lab.snapshot(*args, observed)
+    assert current["AUD_USD"]["signals"] == 1
+    assert current["AUD_USD"]["status"] == {"pending": 1}
+
+
+@pytest.mark.parametrize("lag", [0, 1.000001])
+def test_historical_snapshot_includes_observation_exactly_at_cutoff(tmp_path, lag):
+    observations, prices = tmp_path / "ledger.db", tmp_path / "quotes.db"
+    ledger = DecisionObservationLedger(observations)
+    assert ledger.append(record(lag=lag))
+    database(prices).close()
+    report = lab.snapshot(
+        observations, prices, "rev", "a"*64, MULTIPLES,
+        MONDAY + timedelta(seconds=lag),
+    )
+    assert report["AUD_USD"]["signals"] == 1
+    assert report["AUD_USD"]["status"] == {"pending": 1}

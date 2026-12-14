@@ -369,7 +369,25 @@ def _refresh_research_digest(data_dir, journal_path, review):
         from src.research_digest import publish_digest
         publish_digest(data_dir, journal_path, review)
     except Exception:
-        print('[RESEARCH_DIGEST] {"status":"UNAVAILABLE","reason":"digest-refresh-failed","promotion_allowed":false}', flush=True)
+        # Also invalidate the durable status if the publisher cannot handle its
+        # own failure (including import errors). Keep the last good digest intact.
+        status = {"schema": "mossy.research-digest.v1", "status": "UNAVAILABLE",
+                  "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                  "reason": "digest-refresh-failed", "paper_only": True,
+                  "execution_enabled": False, "promotion_allowed": False}
+        persisted = False
+        if os.getenv("MODE", "").lower() == "demo" and os.getenv("OANDA_ENV", "").lower() == "practice":
+            try:
+                output = Path(data_dir) / "memory" / "research"
+                output.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(output, 0o700)
+                _atomic(output / "digest-status.json", _json(status))
+                persisted = True
+            except Exception:
+                # A broken status sink must not escape into accounting/trading.
+                # Log only allowlisted metadata, never exception text or paths.
+                pass
+        print("[RESEARCH_DIGEST] " + _json({**status, "status_persisted": persisted}), flush=True)
 
 
 def run_once(data_dir, journal_path):
