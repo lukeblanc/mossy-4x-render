@@ -93,19 +93,21 @@ def replay(quotes, ready, now, side, stop, target):
 def _signals(path, revision, fingerprint, start, now):
     # One completed bar can have many one-minute decision events. Keep the first
     # observation that cleared session gating, even when drawdown blocked entry.
+    # Later observations must not change a snapshot taken at an earlier cutoff.
     return _read(path, """
         SELECT o.instrument, o.observer_signal, o.features_json,
                o.completed_bar_close_utc, MIN(e.observed_at_utc)
         FROM learning_opportunities AS o
         CROSS JOIN runtime_decision_events AS e ON e.opportunity_id=o.opportunity_id
         WHERE o.completed_bar_open_utc>=? AND o.completed_bar_open_utc<?
+          AND e.observed_at_utc<=?
           AND o.runtime_revision=? AND o.config_fingerprint=?
           AND o.instrument IN ('AUD_USD','GBP_USD')
           AND o.observer_signal IN ('BUY','SELL') AND e.market_active=1
           AND e.gate_stage NOT IN ('session','cycle','weekend')
           AND e.session_name NOT IN ('UNKNOWN','')
         GROUP BY o.opportunity_id ORDER BY o.completed_bar_open_utc
-    """, (start.isoformat(), now.isoformat(), revision, fingerprint))
+    """, (start.isoformat(), now.isoformat(), now.isoformat(), revision, fingerprint))
 
 
 def _metrics(values):

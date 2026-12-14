@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import sqlite3
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import httpx
@@ -219,3 +220,93 @@ def test_live_mode_and_opt_out_never_start_network(tmp_path, monkeypatch, env):
     monkeypatch.setenv("MODE", "demo")
     monkeypatch.setenv("PRACTICE_HISTORY_ENABLED", "false")
     assert start_history_monitor(tmp_path, tmp_path / "journal") is None
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, ImportError])
+def test_failed_digest_refresh_invalidates_status_without_overwriting_report(tmp_path, monkeypatch, env, capsys, error_type):
+    from src import practice_history, research_digest
+
+    folder = tmp_path / "memory/research"
+    report_path = folder / "digest.json"
+    status_path = folder / "digest-status.json"
+    research_digest._write(report_path, {"status": "RESEARCH_ONLY", "previous_report": True})
+    research_digest._write(status_path, {"status": "AVAILABLE", "generated_at_utc": "2026-01-01T00:00:00+00:00"})
+    previous_report = report_path.read_bytes()
+
+    def broken(*args):
+        raise error_type("private-account private-token")
+
+    monkeypatch.setattr(research_digest, "publish_digest", broken)
+    before = datetime.now(timezone.utc)
+    assert practice_history._refresh_research_digest(tmp_path, tmp_path / "journal", {}) is None
+    after = datetime.now(timezone.utc)
+    status = json.loads(status_path.read_text())
+    assert status["status"] == "UNAVAILABLE"
+    assert status["schema"] == "mossy.research-digest.v1"
+    assert status["reason"] == "digest-refresh-failed"
+    assert before <= datetime.fromisoformat(status["generated_at_utc"]) <= after
+    assert status["paper_only"] and not status["execution_enabled"] and not status["promotion_allowed"]
+    assert report_path.read_bytes() == previous_report
+    assert status_path.stat().st_mode & 0o777 == 0o600
+    assert folder.stat().st_mode & 0o777 == 0o700
+    output = capsys.readouterr().out
+    logged = json.loads(output.removeprefix("[RESEARCH_DIGEST] "))
+    assert logged == {**status, "status_persisted": True}
+    assert "private-account" not in output and "private-token" not in output
+
+
+def test_digest_failure_status_write_error_is_safe_and_visible(tmp_path, monkeypatch, env, capsys):
+    from src import practice_history, research_digest
+
+    def broken(*args):
+        raise RuntimeError("private-account private-token")
+
+    def unwritable(*args):
+        raise OSError("private-path private-token")
+
+    monkeypatch.setattr(research_digest, "publish_digest", broken)
+    monkeypatch.setattr(practice_history, "_atomic", unwritable)
+    assert practice_history._refresh_research_digest(tmp_path, tmp_path / "journal", {}) is None
+    output = capsys.readouterr().out
+    status = json.loads(output.removeprefix("[RESEARCH_DIGEST] "))
+    assert status["status"] == "UNAVAILABLE" and not status["status_persisted"]
+    assert status["generated_at_utc"] and status["reason"] == "digest-refresh-failed"
+    assert not status["execution_enabled"] and not status["promotion_allowed"]
+    assert "private-" not in output
+
+
+@pytest.mark.parametrize("setting,value", [("MODE", "live"), ("MODE", "simulation"), ("OANDA_ENV", "live")])
+def test_digest_failure_fallback_never_writes_outside_practice(tmp_path, monkeypatch, env, capsys, setting, value):
+    from src import practice_history, research_digest
+
+    def broken(*args):
+        raise ImportError("private-token")
+
+    monkeypatch.setenv(setting, value)
+    monkeypatch.setattr(research_digest, "publish_digest", broken)
+    assert practice_history._refresh_research_digest(tmp_path, tmp_path / "journal", {}) is None
+    assert not list(tmp_path.iterdir())
+    status = json.loads(capsys.readouterr().out.removeprefix("[RESEARCH_DIGEST] "))
+    assert status["status"] == "UNAVAILABLE" and not status["status_persisted"]
+
+
+def test_digest_refresh_can_recover_after_fallback_failure(tmp_path, monkeypatch, env):
+    from src import practice_history, research_digest
+
+    def broken(*args):
+        raise RuntimeError("synthetic publisher failure")
+
+    folder = tmp_path / "memory/research"
+    monkeypatch.setattr(research_digest, "publish_digest", broken)
+    practice_history._refresh_research_digest(tmp_path, tmp_path / "journal", {})
+    assert json.loads((folder / "digest-status.json").read_text())["status"] == "UNAVAILABLE"
+
+    def successful(*args):
+        generated = datetime.now(timezone.utc).isoformat()
+        research_digest._write(folder / "digest.json", {"status": "RESEARCH_ONLY", "generated_at_utc": generated})
+        research_digest._write(folder / "digest-status.json", {"status": "AVAILABLE", "generated_at_utc": generated})
+
+    monkeypatch.setattr(research_digest, "publish_digest", successful)
+    practice_history._refresh_research_digest(tmp_path, tmp_path / "journal", {})
+    assert json.loads((folder / "digest-status.json").read_text())["status"] == "AVAILABLE"
+    assert json.loads((folder / "digest.json").read_text())["status"] == "RESEARCH_ONLY"
