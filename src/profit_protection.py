@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import os
 from typing import Dict, Iterable, List, Optional, Protocol
+
+from app.position_close import position_close_fill
 
 try:  # Avoid circular import at module load time for typing only.
     from src.trade_journal import TradeJournal
@@ -25,6 +28,9 @@ class TrailingState:
     open_time: Optional[datetime] = None
     close_cooldown_until: Optional[datetime] = None
     missing_retry_attempted: bool = False
+    waiting_for_market: bool = False
+    close_failures: int = 0
+    last_close_attempt: Optional[datetime] = None
     summary_emitted: bool = False
 
 
@@ -586,23 +592,29 @@ class ProfitProtection:
 
         now_utc = now_utc or datetime.now(timezone.utc)
         final_profit_val = profit if profit is not None else (state.last_profit_ccy if state else None)
-        if state and state.close_cooldown_until and now_utc < state.close_cooldown_until:
-            print(
-                f"{log_prefix}[INFO] close_cooldown_active ticket={trade_id} instrument={instrument} until={state.close_cooldown_until.isoformat()}",
-                flush=True,
-            )
-            self._reconcile_closed(
-                trade_id,
-                instrument,
-                open_trades,
-                state,
-                reason=reason,
-                closed_by="broker_missing_position",
-                final_profit=final_profit_val,
-                now_utc=now_utc,
-                spread_pips=spread_pips,
-            )
-            return True
+        if state and state.last_close_attempt == now_utc:
+            # Smart exits and the inherited time stop can fire in the same cycle.
+            return False
+        market = getattr(self.broker, "close_market_tradeable", None)
+        tradeable = market(instrument) if callable(market) else None
+        if state and state.waiting_for_market and tradeable is True:
+            state.waiting_for_market = False
+            state.close_failures = 0
+            state.close_cooldown_until = None
+            print(f"{log_prefix}[INFO] market_reopened ticket={trade_id} instrument={instrument}", flush=True)
+        if tradeable is False:
+            if not state or not state.waiting_for_market:
+                print(f"{log_prefix}[INFO] close_deferred ticket={trade_id} instrument={instrument} "
+                      "reason=market_not_tradeable", flush=True)
+            if state:
+                # Conflicting or missing prices must not hold an exit forever.
+                # Only an observed closed -> open transition bypasses this delay.
+                state.waiting_for_market = True
+                state.close_cooldown_until = now_utc + timedelta(minutes=15)
+            return False
+        if (state and state.close_cooldown_until and now_utc < state.close_cooldown_until
+                and reason != "HARD_CASH_LOSS_FLOOR"):
+            return False
 
         spread_clause = f" spread={spread_pips:.2f}" if spread_pips is not None else ""
         if pips is not None:
@@ -620,7 +632,11 @@ class ProfitProtection:
             flush=True,
         )
 
-        if snapshot_ok and long_units == 0 and short_units == 0:
+        if not snapshot_ok:
+            print(f"{log_prefix}[WARN] close_deferred ticket={trade_id} instrument={instrument} "
+                  "reason=unverified_position", flush=True)
+            return False
+        if long_units == 0 and short_units == 0:
             print(
                 f"{log_prefix}[INFO] snapshot_shows_closed ticket={trade_id} instrument={instrument} {snapshot_clause}",
                 flush=True,
@@ -637,6 +653,8 @@ class ProfitProtection:
             )
             return True
 
+        if state:
+            state.last_close_attempt = now_utc
         payload = self._close_payload(long_units, short_units)
         print(
             f"{log_prefix}[INFO] attempting_close ticket={trade_id} instrument={instrument} sides=long:{long_units:.0f} short:{short_units:.0f} payload={payload} reason={reason}",
@@ -670,6 +688,8 @@ class ProfitProtection:
             return True
 
         error_code = self._extract_error_code(result)
+        if state:
+            self._defer_retry(state, now_utc, error_code)
         missing_position_flag = error_code == "CLOSEOUT_POSITION_DOESNT_EXIST" or self._response_indicates_missing_position(result)
 
         if missing_position_flag:
@@ -698,7 +718,7 @@ class ProfitProtection:
             if not refreshed_ok:
                 snapshot_after = self._list_open_trades_quietly()
                 instrument_open = self._instrument_open_in_snapshot(snapshot_after, instrument, trade_id)
-                if instrument_open is False:
+                if snapshot_after is not None and instrument_open is False:
                     print(
                         f"{log_prefix}[INFO] treated_as_closed_after_missing_position ticket={trade_id} instrument={instrument} snapshot=absent{spread_clause}",
                         flush=True,
@@ -743,6 +763,8 @@ class ProfitProtection:
                     return True
 
                 retry_error = self._extract_error_code(retry_result)
+                if state:
+                    self._defer_retry(state, now_utc, retry_error)
                 if retry_error == "CLOSEOUT_POSITION_DOESNT_EXIST" or self._response_indicates_missing_position(retry_result):
                     refreshed_snapshot = self._position_snapshot(instrument)
                     refreshed_long, refreshed_short, refreshed_ok = self._snapshot_units(refreshed_snapshot, trade_id)
@@ -765,7 +787,6 @@ class ProfitProtection:
                         return True
                 if state:
                     state.missing_retry_attempted = True
-                    state.close_cooldown_until = now_utc + timedelta(seconds=60)
                 refreshed_clause = (
                     "snapshot=missing" if not refreshed_ok else f"long={refreshed_long:.0f} short={refreshed_short:.0f}"
                 )
@@ -802,42 +823,21 @@ class ProfitProtection:
 
         print(
             f"{log_prefix}[WARN] Close failed ticket={trade_id} {metric_clause} floor={floor:.2f} "
-            f"high_water={high_water:.2f} reason={reason} resp={result}{spread_clause}",
+            f"high_water={high_water:.2f} reason={reason} error={error_code or status}{spread_clause}",
             flush=True,
         )
         return False
 
-    def _execute_closeout(self, trade_id: str, instrument: str, long_units: float, short_units: float) -> Dict:
-        """Send a side-specific closeout request."""
-
-        try:
-            if hasattr(self.broker, "close_position"):
-                if short_units != 0 and long_units == 0:
-                    payload = {"long_units": "0", "short_units": "ALL"}
-                elif long_units != 0 and short_units == 0:
-                    payload = {"long_units": "ALL", "short_units": "0"}
-                elif short_units != 0 and long_units != 0:
-                    payload = {"long_units": "ALL", "short_units": "ALL"}
-                else:
-                    payload = {"long_units": "ALL", "short_units": "ALL"}
-
-                return self.broker.close_position(
-                    instrument,
-                    long_units=payload["long_units"],
-                    short_units=payload["short_units"],
-                    trade_id=trade_id,
-                )
-            if hasattr(self.broker, "close_trade"):
-                return self.broker.close_trade(trade_id, instrument=instrument)
-        except AttributeError:
-            return {"status": "ERROR", "errorCode": "close-not-supported"}
-        except Exception as exc:  # pragma: no cover - defensive logging
-            print(
-                f"[TRAIL][ERROR] Exception closing {instrument}: {exc}",
-                flush=True,
-            )
-            return {"status": "ERROR", "error": str(exc)}
-        return {"status": "ERROR", "errorCode": "close-not-supported"}
+    @staticmethod
+    def _defer_retry(state: TrailingState, now: datetime, code: Optional[str]) -> None:
+        # A cancellation can contradict a still-tradeable quote. Repeated "true"
+        # readings alone never reset the backoff. Independent emergency controls
+        # are unaffected and a hard-loss exit bypasses this ordinary retry timer.
+        state.close_failures = min(state.close_failures + 1, 5)
+        minutes = min(15, 2 ** (state.close_failures - 1))
+        if code in {"MARKET_HALTED", "MARKET_CLOSED", "INSTRUMENT_NOT_TRADEABLE"}:
+            minutes = 15
+        state.close_cooldown_until = now + timedelta(minutes=minutes)
 
     @staticmethod
     def _close_payload(long_units: float, short_units: float) -> Dict[str, str]:
@@ -854,18 +854,32 @@ class ProfitProtection:
 
         try:
             if hasattr(self.broker, "close_position_side"):
-                return self.broker.close_position_side(instrument, long_units, short_units)
-            if hasattr(self.broker, "close_trade"):
-                return self.broker.close_trade(trade_id, instrument=instrument)
+                result = self.broker.close_position_side(instrument, long_units, short_units)
+            elif hasattr(self.broker, "close_trade"):
+                result = self.broker.close_trade(trade_id, instrument=instrument)
+            else:
+                return {"status": "ERROR", "errorCode": "close-not-supported"}
+            if not isinstance(result, dict):
+                return {"status": "ERROR", "errorCode": "UNVERIFIED_CLOSE"}
+            status = result.get("status")
+            if status == "SIMULATED" and getattr(self.broker, "mode", "simulation") == "simulation":
+                return {"status": "SIMULATED"}
+            if not isinstance(status, str):
+                return {"status": "ERROR", "errorCode": "UNVERIFIED_CLOSE"}
+            if status not in ("CLOSED", "FILLED", "SIMULATED"):
+                return result
+            fill = position_close_fill(result.get("response"), instrument, long_units, short_units, trade_id)
+            if fill is None or status == "SIMULATED":
+                return {"status": "ERROR", "errorCode": "UNVERIFIED_CLOSE"}
+            return {"status": "CLOSED", "verified_fill": fill}
         except AttributeError:
             return {"status": "ERROR", "errorCode": "close-not-supported"}
         except Exception as exc:  # pragma: no cover - defensive logging
             print(
-                f"[TRAIL][ERROR] Exception closing {instrument}: {exc}",
+                f"[TRAIL][ERROR] Exception closing {instrument}: {type(exc).__name__}",
                 flush=True,
             )
             return {"status": "ERROR", "error": str(exc)}
-        return {"status": "ERROR", "errorCode": "close-not-supported"}
 
     @staticmethod
     def _extract_error_code(result: Dict) -> Optional[str]:
@@ -1174,7 +1188,7 @@ class ProfitProtection:
                 tid = self._trade_id(trade)
                 inst = trade.get("instrument")
                 if (trade_id is not None and tid is not None and str(tid) == str(trade_id)) or (
-                    instrument and inst == instrument
+                    trade_id is None and instrument and inst == instrument
                 ):
                     if isinstance(trade, dict):
                         trade["state"] = "CLOSED"
@@ -1192,6 +1206,8 @@ class ProfitProtection:
         except Exception:  # pragma: no cover - defensive
             return None
         if snapshot is not None:
+            if not isinstance(snapshot, dict) or snapshot.get("instrument", instrument) != instrument:
+                return None
             return snapshot
         try:
             if hasattr(self.broker, "list_open_trades"):
@@ -1203,7 +1219,7 @@ class ProfitProtection:
                         return {"instrument": instrument, "longUnits": "0", "shortUnits": "0"}
                     if units > 0:
                         return {"instrument": instrument, "longUnits": str(units), "shortUnits": "0"}
-                        return {"instrument": instrument, "longUnits": "0", "shortUnits": str(units)}
+                    return {"instrument": instrument, "longUnits": "0", "shortUnits": str(units)}
         except Exception:  # pragma: no cover - defensive
             return None
         if fallback_units is not None:
@@ -1219,14 +1235,19 @@ class ProfitProtection:
         """Extract long/short units from a broker snapshot."""
         if not isinstance(snapshot, dict):
             return 0.0, 0.0, False
-        long_raw = snapshot.get("longUnits") or (snapshot.get("long") or {}).get("units")
-        short_raw = snapshot.get("shortUnits") or (snapshot.get("short") or {}).get("units")
         try:
-            long_val = float(long_raw)
-        except (TypeError, ValueError):
-            long_val = 0.0
-        try:
-            short_val = float(short_raw)
-        except (TypeError, ValueError):
-            short_val = 0.0
+            long_raw = snapshot["longUnits"] if "longUnits" in snapshot else snapshot["long"]["units"]
+            short_raw = snapshot["shortUnits"] if "shortUnits" in snapshot else snapshot["short"]["units"]
+            long_val, short_val = float(long_raw), float(short_raw)
+        except (TypeError, ValueError, OverflowError, KeyError):
+            return 0.0, 0.0, False
+        if not (math.isfinite(long_val) and math.isfinite(short_val) and long_val >= 0 >= short_val):
+            return 0.0, 0.0, False
+        # A position-side ALL must not flatten unrelated tickets.
+        if long_val and short_val:
+            return 0.0, 0.0, False
+        side = snapshot.get("long" if long_val else "short")
+        if (long_val or short_val) and isinstance(side, dict) and "tradeIDs" in side:
+            if side["tradeIDs"] != [str(trade_id)]:
+                return 0.0, 0.0, False
         return long_val, short_val, True

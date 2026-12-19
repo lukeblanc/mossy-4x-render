@@ -2085,6 +2085,8 @@ async def decision_cycle() -> None:
                     "entry_source": "broker_fill",
                     "signal_price": entry_price,
                 }
+                if result.get("verified_stop_risk_aud") is not None:
+                    gating_flags["verified_stop_risk_aud"] = result["verified_stop_risk_aud"]
                 execution_quality = summarize_fill_execution(
                     result.get("response"),
                     side=evaluation.signal,

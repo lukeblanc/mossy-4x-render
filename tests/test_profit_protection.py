@@ -127,8 +127,8 @@ def test_close_trade_handles_missing_snapshot_without_units():
         units=None,
     )
 
-    assert result is True
-    assert broker.closed[-1]["payload"] == {"longUnits": "0", "shortUnits": "0"}
+    assert result is False
+    assert broker.closed == []
 
 
 def test_trailing_giveback_closes_at_floor(capsys):

@@ -211,37 +211,6 @@ class LearningProfitProtection(ProfitProtection):
                 closed.append(tracked_id)
         return closed
 
-    @staticmethod
-    def _extract_close_fill(result: Dict) -> dict[str, object]:
-        payload = result.get("response") if isinstance(result, dict) else None
-        payload = payload if isinstance(payload, dict) else {}
-        pnl_total = 0.0
-        found_pnl = False
-        exit_price: Optional[float] = None
-        closed_at: Optional[datetime] = None
-        for key, value in payload.items():
-            if not isinstance(value, dict) or "FillTransaction" not in key:
-                continue
-            pnl_raw = value.get("pl")
-            if pnl_raw is not None:
-                try:
-                    pnl_total += float(pnl_raw)
-                    found_pnl = True
-                except (TypeError, ValueError):
-                    pass
-            if exit_price is None and value.get("price") is not None:
-                try:
-                    exit_price = float(value.get("price"))
-                except (TypeError, ValueError):
-                    exit_price = None
-            if closed_at is None:
-                closed_at = LearningProfitProtection._parse_datetime(value.get("time"))
-        return {
-            "pnl": pnl_total if found_pnl else None,
-            "exit_price": exit_price,
-            "closed_at": closed_at,
-        }
-
     def _execute_closeout(
         self,
         trade_id: str,
@@ -250,8 +219,9 @@ class LearningProfitProtection(ProfitProtection):
         short_units: float,
     ) -> Dict:
         result = super()._execute_closeout(trade_id, instrument, long_units, short_units)
-        fill = self._extract_close_fill(result)
-        if fill.get("pnl") is not None or fill.get("exit_price") is not None:
+        self._close_fills.pop(str(trade_id), None)
+        fill = result.get("verified_fill")
+        if result.get("status") == "CLOSED" and isinstance(fill, dict):
             self._close_fills[str(trade_id)] = fill
         return result
 

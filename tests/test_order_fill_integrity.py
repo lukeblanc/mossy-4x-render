@@ -88,6 +88,7 @@ def test_entry_journal_uses_actual_fill_price_size_and_time(runtime, monkeypatch
     broker, risk, _, engine = prepare_decision(runtime, monkeypatch)
     engine.evaluate_all.return_value = engine.evaluate_all.return_value[:1]
     broker.place_order.return_value = confirmed_order_result(units=90, price=1.20123, trade_id="42")
+    broker.place_order.return_value["verified_stop_risk_aud"] = "0.1386"
     asyncio.run(main.decision_cycle())
     record = main.journal.record_entry.call_args.kwargs
     assert record["trade_id"] == "42"
@@ -96,6 +97,7 @@ def test_entry_journal_uses_actual_fill_price_size_and_time(runtime, monkeypatch
     assert record["timestamp_utc"] == datetime(2026, 9, 8, 6, tzinfo=timezone.utc)
     assert record["stop_loss_price"] == pytest.approx(1.20023)
     assert record["gating_flags"]["signal_price"] == 1.2
+    assert record["gating_flags"]["verified_stop_risk_aud"] == "0.1386"
     risk.register_entry.assert_called_once()
 
 
