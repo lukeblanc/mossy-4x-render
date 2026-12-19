@@ -129,7 +129,7 @@ class DummyClient:
                     }
                 },
             )
-        return DummyResponse(status_code=200)
+        return DummyResponse(status_code=200, payload=self.recorder.get("close_body"))
 
 
 class ErrorResponse:
@@ -195,6 +195,7 @@ def test_place_order_uses_absolute_tp_price_for_sell(monkeypatch):
     assert result["status"] == "SENT"
     order = recorded["payload"]["order"]
     assert order["units"] == "-500"
+    assert Decimal(result["verified_stop_risk_aud"]) == Decimal("0.5")
     assert order["stopLossOnFill"]["distance"] == "0.00100"
     assert order["takeProfitOnFill"]["price"] == "1.19500"
     assert "distance" not in order["takeProfitOnFill"]
@@ -604,7 +605,11 @@ def test_usd_jpy_tp_price_is_rounded(monkeypatch, capsys):
 
 def test_close_position_side_uses_put(monkeypatch):
     _configure_settings(monkeypatch)
-    recorded = {}
+    recorded = {"close_body": {"longOrderFillTransaction": {
+        "id": "5", "type": "ORDER_FILL", "instrument": "EUR_USD", "units": "-1",
+        "time": "2026-01-05T10:00:00Z", "price": "1.101", "pl": "0.02",
+        "tradesClosed": [{"tradeID": "2", "units": "-1"}],
+    }}}
     monkeypatch.setattr(Broker, "_client", lambda self: DummyClient(recorded))
 
     broker = Broker()
@@ -626,3 +631,16 @@ def test_failed_broker_reads_are_not_reported_as_zero_or_no_positions(monkeypatc
     assert broker.current_spread("EUR_USD") is None
     assert broker.get_unrealized_profit("EUR_USD") is None
     assert broker.position_snapshot("EUR_USD") is None
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"longOrderCreateTransaction": {"id": "5"}},
+    {"longOrderCancelTransaction": {"reason": "MARKET_HALTED"}},
+    {"longOrderFillTransaction": {"tradeReduced": {"tradeID": "2"}}},
+])
+def test_acknowledgement_without_a_complete_close_is_not_success(monkeypatch, body, capsys):
+    _configure_settings(monkeypatch)
+    monkeypatch.setattr(Broker, "_client", lambda self: DummyClient({"close_body": body}))
+    result = Broker().close_position_side("EUR_USD", long_units=1, short_units=0)
+    assert result["status"] == "ERROR"
+    assert "Closed position" not in capsys.readouterr().out

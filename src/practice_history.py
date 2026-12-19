@@ -135,6 +135,7 @@ def build_review(transactions, *, account, cursor, balance, journal_rows=()):
                     "entry_order_id": tx.get("orderID"), "entry_transaction_id": tx["id"],
                     "initial_units": units, "remaining_units": units,
                     "close_timestamp_utc": None, "exit_price": None, "exit_reason": None,
+                    "exit_order_id": None, "exit_transaction_id": None, "exit_execution_quality": None,
                     "partial_reductions": 0, "commission_allocation": "BROKER_DIRECT",
                     "entry_execution_quality": quality,
                     "requested_stop_on_fill": order.get("stopLossOnFill"),
@@ -152,7 +153,8 @@ def build_review(transactions, *, account, cursor, balance, journal_rows=()):
                     raise EvidenceError("close-unit-mismatch")
                 if action == "close":
                     trade.update(close_timestamp_utc=tx["time"], exit_price=leg.get("price", tx.get("price")),
-                                 exit_reason=tx.get("reason"))
+                                 exit_reason=tx.get("reason"), exit_order_id=tx.get("orderID"),
+                                 exit_transaction_id=tx["id"], exit_execution_quality=quality if len(legs) == 1 else None)
                 else:
                     trade["partial_reductions"] += 1
             trade["gross_pl"] += number(leg.get("realizedPL", "0"))

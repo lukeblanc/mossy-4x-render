@@ -41,17 +41,30 @@ def _quotes(path, pair, start, now):
     return quotes
 
 
-def replay(quotes, ready, now, side, stop, target):
+def _trace_gap(trace, reason, start, end):
+    if trace is not None:
+        trace.update(reason=reason, from_utc=start.isoformat(), to_utc=end.isoformat(),
+                     interval_seconds=(end - start).total_seconds())
+
+
+def replay(quotes, ready, now, side, stop, target, *, trace=None):
     """End a paired sample only when all four alternatives resolve on valid quotes."""
     direction = 1 if side == "BUY" else -1
     first = bisect_left(quotes, (ready,))
     if first == len(quotes):
+        if now < ready:
+            _trace_gap(trace, "waiting_for_delay", now, ready)
+        else:
+            _trace_gap(trace, "no_entry_quote", ready, now)
         return ("gap" if now - ready > MAX_GAP else "pending"), {}
     _, entered, bid, ask = quotes[first]
     if entered - ready > MAX_GAP:
+        _trace_gap(trace, "late_entry_quote", ready, entered)
         return "gap", {}
     if ask - bid >= stop:
         return "spread_at_stop", {}
+    if trace is not None:
+        trace["entered_at_utc"] = entered.isoformat()
     price = ask if direction == 1 else bid
     previous = entered
     trail_stop = -stop
@@ -60,6 +73,7 @@ def replay(quotes, ready, now, side, stop, target):
     for index in range(first + 1, len(quotes)):
         _, seen, bid, ask = quotes[index]
         if not previous < seen <= previous + MAX_GAP:
+            _trace_gap(trace, "receipt_order" if seen <= previous else "path_gap", previous, seen)
             return "gap", {}
         previous = seen
         elapsed = seen - entered
@@ -86,7 +100,11 @@ def replay(quotes, ready, now, side, stop, target):
             elif move > 0 and ask - bid < stop:
                 confirmed = ask if direction == 1 else bid
         if len(results) == len(ARMS):
+            if trace is not None:
+                trace["resolved_at_utc"] = seen.isoformat()
+                trace["pips"] = results.copy()
             return "paired", results
+    _trace_gap(trace, "no_next_quote", previous, now)
     return ("gap" if now - previous > MAX_GAP else "pending"), {}
 
 
@@ -96,7 +114,8 @@ def _signals(path, revision, fingerprint, start, now):
     # Later observations must not change a snapshot taken at an earlier cutoff.
     return _read(path, """
         SELECT o.instrument, o.observer_signal, o.features_json,
-               o.completed_bar_close_utc, MIN(e.observed_at_utc)
+               o.completed_bar_close_utc, MIN(e.observed_at_utc),
+               o.opportunity_id, o.completed_bar_open_utc
         FROM learning_opportunities AS o
         CROSS JOIN runtime_decision_events AS e ON e.opportunity_id=o.opportunity_id
         WHERE o.completed_bar_open_utc>=? AND o.completed_bar_open_utc<?
@@ -119,7 +138,7 @@ def _metrics(values):
     }
 
 
-def snapshot(observations, prices, revision, fingerprint, multiples, now):
+def snapshot(observations, prices, revision, fingerprint, multiples, now, *, audit=False):
     """Rolling, reproducible cohort, not incremental trade counts or account P&L."""
     now = now.astimezone(timezone.utc)
     start = now - timedelta(hours=24)
@@ -129,13 +148,24 @@ def snapshot(observations, prices, revision, fingerprint, multiples, now):
         "revision": revision[:12], "config": fingerprint[:12],
         "as_of": now.isoformat(), "hours": 24, "atr_multiples": multiples,
     }
+    # Opt in only on offline copies. Never emit individual rows in monitor().
+    if audit:
+        report["audit"] = {"revision": revision, "config": fingerprint, "rows": []}
     for pair in PAIRS:
         quotes = _quotes(prices, pair, start, now)
         counts = Counter()
+        gaps = Counter()
         samples = {name: [] for name in ARMS}
-        for instrument, side, features, closed, observed in rows:
+        for instrument, side, features, closed, observed, opportunity_id, opened in rows:
             if instrument != pair:
                 continue
+            trace = {}
+            if audit:
+                trace = {
+                    "opportunity_id": opportunity_id, "instrument": pair, "side": side,
+                    "bar_open_utc": opened, "observed_at_utc": observed,
+                }
+                report["audit"]["rows"].append(trace)
             try:
                 seen = datetime.fromisoformat(observed)
                 close = datetime.fromisoformat(closed)
@@ -146,17 +176,23 @@ def snapshot(observations, prices, revision, fingerprint, multiples, now):
                 if not (close <= seen <= now and seen - close < timedelta(minutes=5)):
                     raise ValueError("stale bar")
             except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
-                counts["invalid"] += 1
-                continue
-            if seen.weekday() >= 5:
-                counts["weekend"] += 1
-                continue
-            state, outcomes = replay(quotes, seen + DELAY, now, side, stop, target)
+                state, outcomes = "invalid", {}
+            else:
+                if seen.weekday() >= 5:
+                    state, outcomes = "weekend", {}
+                else:
+                    state, outcomes = replay(quotes, seen + DELAY, now, side, stop, target,
+                                             trace=trace)
+            if state == "gap":
+                gaps[trace["reason"]] += 1
+            if audit:
+                trace["status"] = state
             counts[state] += 1
             for name, value in outcomes.items():
                 samples[name].append(value)
         report[pair] = {
             "quotes": len(quotes), "signals": sum(counts.values()), "status": dict(counts),
+            "gap_reasons": dict(gaps),
             "arms": {name: _metrics(values) for name, values in samples.items()},
         }
     return report

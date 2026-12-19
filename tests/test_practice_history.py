@@ -310,3 +310,43 @@ def test_digest_refresh_can_recover_after_fallback_failure(tmp_path, monkeypatch
     practice_history._refresh_research_digest(tmp_path, tmp_path / "journal", {})
     assert json.loads((folder / "digest-status.json").read_text())["status"] == "AVAILABLE"
     assert json.loads((folder / "digest.json").read_text())["status"] == "RESEARCH_ONLY"
+
+
+def test_matched_stop_audit_binds_exact_fill_with_costs_and_no_unfiltered_payload():
+    from types import SimpleNamespace
+    from src.cohort_scoreboard import summarize
+    rows = history()[:2]
+    rows.extend([
+        dict(id="3", type="MARKET_ORDER", accountID=ACCOUNT, time="2026-11-01T00:00:03Z",
+             instrument="AUD_USD", units="10", stopLossOnFill={"distance": "0.0100"}),
+        dict(id="4", type="ORDER_FILL", orderID="3", reason="MARKET_ORDER", accountID=ACCOUNT,
+             time="2026-11-01T00:00:04Z", units="10", instrument="AUD_USD", price="0.7000",
+             pl="0", commission="0.02", accountBalance="99.98",
+             tradeOpened=dict(tradeID="4", price="0.7000", units="10")),
+        dict(id="5", type="STOP_LOSS_ORDER", tradeID="4", price="0.6900", accountID=ACCOUNT,
+             time="2026-11-01T00:00:05Z"),
+        dict(id="6", type="STOP_LOSS_ORDER", tradeID="4", price="0.6890", accountID=ACCOUNT,
+             replacesOrderID="5", time="2026-11-01T00:00:06Z"),
+        dict(id="7", type="ORDER_FILL", orderID="6", reason="STOP_LOSS_ORDER", accountID=ACCOUNT,
+             time="2026-11-01T00:00:07Z", units="-10", instrument="AUD_USD", price="0.6800",
+             pl="-0.30", commission="0.01", financing="-0.005", accountBalance="99.665",
+             halfSpreadCost="999", fullPrice={"bids": [{"price": "0.6801"}], "asks": [{"price": "0.6803"}]},
+             tradesClosed=[dict(tradeID="4", price="0.6800", units="10", realizedPL="-0.30",
+                                financing="-0.005", halfSpreadCost="999")]),
+    ])
+    context = dict(trade_id="4", instrument="AUD_USD", timestamp_utc=rows[3]["time"], run_tag="MINI_RUN",
+                   gating_flags={"verified_stop_risk_aud": "0.19", "do_not_log": "sensitive"})
+    _, trades, _ = review(rows, balance="99.665", journal_rows=[context])
+    outcome = SimpleNamespace(trade_id="4", side="BUY", instrument="AUD_USD", run_tag="MINI_RUN",
+                              realized_pnl_ccy=-0.30)
+    report = summarize([outcome], trades)
+    worst = report["by_final_exit"]["STOP_LOSS_ORDER"]["worst_net_stop"]
+    assert worst["fill_id"] == "7" and worst["closed_utc"] == "2026-11-01T00:00:07+00:00"
+    assert worst["stop"] == Decimal("0.6890") and worst["fill"] == Decimal("0.6800")
+    assert worst["requested_price_r"] == -2
+    assert worst["spread_pips_at_fill"] == pytest.approx(2)
+    assert worst["depth_impact_pips"] == pytest.approx(1)
+    assert worst["planned_aud"] == Decimal("0.19") and worst["net_aud"] == Decimal("-0.335")
+    assert worst["cost_drag_aud"] == Decimal("0.035")
+    assert worst["commission_aud"] == Decimal("0.03") and worst["financing_aud"] == Decimal("-0.005")
+    assert "sensitive" not in str(report) and ACCOUNT not in str(report)

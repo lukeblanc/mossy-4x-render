@@ -14,6 +14,7 @@ from typing import Dict, Literal, Optional
 import httpx
 
 from app.config import settings
+from app.position_close import position_close_fill
 from src.cash_risk import configured_cash_risk_limit
 from src.practice_experiment import ExperimentBlocked, PracticeExperiment
 
@@ -181,6 +182,7 @@ class Broker:
             persisted_halt = ""
         self._entry_halted_reason: Optional[str] = persisted_halt or None
         self._account_currency: Optional[str] = None
+        self._exit_prices: dict[str, tuple[float, bool]] = {}
         self._loss_conversion_cache: dict[tuple[str, str], tuple[float, float]] = {}
         self._demo_trade_evidence_lock = threading.RLock()
         self._demo_trade_evidence_local = threading.local()
@@ -1146,7 +1148,8 @@ class Broker:
                     )
                     print(f"[OANDA] DEMO TRADE OPENED trade_id={filled['trade_id']} "
                           f"price={filled['price']} units={filled['units']}", flush=True)
-                    return {"status": "SENT", "response": data}
+                    return {"status": "SENT", "response": data,
+                            "verified_stop_risk_aud": str(actual_stop_risk)}
                 if self.mode == "demo":
                     print(f"[OANDA] DEMO ORDER FAILED {resp.text}", flush=True)
                 else:
@@ -1296,6 +1299,13 @@ class Broker:
         except Exception:
             return None
 
+    def close_market_tradeable(self, instrument: str) -> bool | None:
+        """Use the current spread read, without an extra round trip before protective exits."""
+        seen = getattr(self, "_exit_prices", {}).get(instrument)
+        if seen is None or time.monotonic() - seen[0] > 15:
+            return None
+        return seen[1]
+
     def close_position_side(self, instrument: str, long_units: float, short_units: float) -> Dict:
         """Close a position using side-specific payloads for the OANDA positions close endpoint."""
 
@@ -1327,23 +1337,31 @@ class Broker:
                     f"/v3/accounts/{self.account}/positions/{instrument}/close",
                     json=payload,
                 )
-                if resp.status_code in (200, 201):
-                    print(f"[OANDA] Closed position {instrument} payload={payload}", flush=True)
-                    return {"status": "CLOSED", "response": resp.json()}
-                print(
-                    f"[OANDA] Failed to close {instrument} status={resp.status_code} body={resp.text}",
-                    flush=True,
-                )
-                return {
-                    "status": "ERROR",
-                    "code": resp.status_code,
-                    "text": resp.text,
-                }
+                try:
+                    body = resp.json()
+                except (TypeError, ValueError):
+                    body = None
+                if resp.status_code in (200, 201) and position_close_fill(
+                    body, instrument, long_units, short_units
+                ) is not None:
+                    return {"status": "CLOSED", "response": body}
+
+                # Never log raw account responses or treat an acknowledgement as a fill.
+                code = None
+                if isinstance(body, dict):
+                    code = body.get("errorCode")
+                    for side in ("long", "short"):
+                        cancel = body.get(side + "OrderCancelTransaction")
+                        reject = body.get(side + "OrderRejectTransaction")
+                        if isinstance(cancel, dict):
+                            code = cancel.get("reason") or code
+                        if isinstance(reject, dict):
+                            code = reject.get("rejectReason") or code
+                if not isinstance(code, str) or not code.replace("_", "").isalnum() or len(code) > 80:
+                    code = "UNVERIFIED_CLOSE"
+                return {"status": "ERROR", "code": resp.status_code, "errorCode": code}
         except Exception as exc:
-            print(
-                f"[OANDA] Exception closing position {instrument}: {exc}", flush=True
-            )
-            return {"status": "ERROR", "error": str(exc)}
+            return {"status": "ERROR", "reason": type(exc).__name__}
 
     # Backwards-compatible wrapper.
     def close_position(
@@ -1383,6 +1401,7 @@ class Broker:
         return None
 
     def current_spread(self, instrument: str) -> Optional[float]:
+        getattr(self, "_exit_prices", {}).pop(instrument, None)
         if not (self.key and self.account):
             return None
         try:
@@ -1397,6 +1416,12 @@ class Broker:
                 if not data:
                     return None
                 price = data[0]
+                if price.get("instrument") == instrument:
+                    flag = price.get("tradeable")
+                    if flag is None and price.get("status") in ("tradeable", "non-tradeable"):
+                        flag = price["status"] == "tradeable"
+                    if isinstance(flag, bool):
+                        self.__dict__.setdefault("_exit_prices", {})[instrument] = (time.monotonic(), flag)
                 bids = price.get("bids") or []
                 asks = price.get("asks") or []
                 if not bids or not asks:

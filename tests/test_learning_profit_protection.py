@@ -38,6 +38,9 @@ class BrokerWithCloseFill:
             "status": "CLOSED",
             "response": {
                 "longOrderFillTransaction": {
+                    "id": "8", "type": "ORDER_FILL", "instrument": "AUD_USD",
+                    "units": "-1000",
+                    "tradesClosed": [{"tradeID": "broker-trade-99", "units": "-1000"}],
                     "pl": "0.55",
                     "price": "0.66010",
                     "time": "2026-07-11T07:10:00Z",
