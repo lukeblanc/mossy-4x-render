@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from datetime import datetime, timezone
 from copy import deepcopy
@@ -21,6 +22,32 @@ from src.practice_experiment import ExperimentBlocked, PracticeExperiment
 PRACTICE = "https://api-fxpractice.oanda.com"
 LIVE = "https://api-fxtrade.oanda.com"
 
+# Only set during a practice protection audit. One extra GET shared between
+# trade detail and conversion, never between threads or independent audits.
+_audit_retry_until = ContextVar("audit_retry_until", default=None)
+
+
+def _evidence_get(client, path, *, source, **kwargs):
+    deadline = _audit_retry_until.get()
+    if not deadline:
+        return client.get(path, **kwargs)
+    try:
+        response = client.get(path, **kwargs)
+    except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError):
+        if time.monotonic() >= deadline:
+            raise
+        reason = "transport"
+    else:
+        if response.status_code not in (500, 502, 503, 504) or time.monotonic() >= deadline:
+            return response
+        reason = str(response.status_code)
+    _audit_retry_until.set(0.0)
+    print(f"[BROKER][AUDIT-RETRY] source={source} reason={reason}", flush=True)
+    # HTTPX timeout is per I/O phase. Don't repeat the normal 15s wait.
+    if isinstance(client, httpx.Client):
+        kwargs["timeout"] = 0.75
+    return client.get(path, **kwargs)
+
 
 class TradeReadError(RuntimeError):
     """Expose only a safe status code, never a broker body or account URL."""
@@ -35,7 +62,7 @@ def read_trade_details(client, account: str, trade_id: str) -> Optional[Dict]:
     ticket = str(trade_id)
     if not ticket.isascii() or not ticket.isdigit() or int(ticket) <= 0:
         return None
-    response = client.get(f"/v3/accounts/{account}/trades/{ticket}")
+    response = _evidence_get(client, f"/v3/accounts/{account}/trades/{ticket}", source="detail")
     if response.status_code == 404:
         # Explicit IDs and ALL include closed trades without scanning history.
         response = client.get(f"/v3/accounts/{account}/trades",
@@ -181,6 +208,7 @@ class Broker:
         except (OSError, UnicodeError):
             persisted_halt = ""
         self._entry_halted_reason: Optional[str] = persisted_halt or None
+        self._report_audit_marker()
         self._account_currency: Optional[str] = None
         self._exit_prices: dict[str, tuple[float, bool]] = {}
         self._loss_conversion_cache: dict[tuple[str, str], tuple[float, float]] = {}
@@ -262,6 +290,14 @@ class Broker:
         """Observe the latch without broker calls, recovery, or other side effects."""
         return self._entry_halted_reason
 
+    def _report_audit_marker(self) -> None:
+        if self._entry_halted_reason == "protective-stop-audit-unavailable":
+            try:
+                stamp = self._entry_halt_path.stat().st_mtime_ns
+            except OSError:
+                return
+            print(f"[BROKER][AUDIT-MARKER] mtime_ns={stamp}", flush=True)
+
     def _latch_entry_halt(self, reason: str) -> None:
         self._entry_halted_reason = reason
         try:
@@ -269,6 +305,7 @@ class Broker:
             temporary = self._entry_halt_path.with_suffix(".tmp")
             temporary.write_text(f"{reason}\n", encoding="utf-8")
             os.replace(temporary, self._entry_halt_path)
+            self._report_audit_marker()
         except OSError as exc:
             print(f"[BROKER][CRITICAL] Could not persist entry halt: {exc}", flush=True)
 
@@ -346,6 +383,17 @@ class Broker:
             return None
 
     def _open_trade_protection_status(
+        self, client, summary: dict
+    ) -> bool | Literal["closed"] | None:
+        practice = (self.mode == "demo" and settings.OANDA_ENV == "practice"
+                    and self.base_url == PRACTICE and self.account and self.key)
+        token = _audit_retry_until.set(time.monotonic() + 1.5 if practice else None)
+        try:
+            return self._check_trade_protection(client, summary)
+        finally:
+            _audit_retry_until.reset(token)
+
+    def _check_trade_protection(
         self, client, summary: dict
     ) -> bool | Literal["closed"] | None:
         """Return True for protection, "closed" for closure, False/None for failure.
@@ -447,7 +495,7 @@ class Broker:
             return failure("trade-instrument-invalid")
         conversion = self.conversion_rate(quote_currency, "AUD")
         cash_limit = configured_cash_risk_limit()
-        if conversion is None or not math.isfinite(conversion) or conversion <= 0:
+        if conversion is None or isinstance(conversion, bool) or not math.isfinite(conversion) or conversion <= 0:
             return failure("loss-conversion-unavailable", unknown=True)
         if cash_limit <= 0:
             return failure("cash-risk-limit-invalid", unknown=True)
@@ -977,6 +1025,7 @@ class Broker:
                             return {"status": "BLOCKED", "reason": "experiment-preflight-failed"}
                     except ExperimentBlocked as exc:
                         return {"status": "BLOCKED", "reason": str(exc)}
+                submitted_at = datetime.now(timezone.utc).isoformat()
                 resp = client.post(f"/v3/accounts/{self.account}/orders", json=payload)
                 if resp.status_code in (200, 201):
                     data = resp.json()
@@ -1149,6 +1198,8 @@ class Broker:
                     print(f"[OANDA] DEMO TRADE OPENED trade_id={filled['trade_id']} "
                           f"price={filled['price']} units={filled['units']}", flush=True)
                     return {"status": "SENT", "response": data,
+                            "pre_order_loss_factor": str(loss_conversion),
+                            "submitted_at_utc": submitted_at,
                             "verified_stop_risk_aud": str(actual_stop_risk)}
                 if self.mode == "demo":
                     print(f"[OANDA] DEMO ORDER FAILED {resp.text}", flush=True)
@@ -1499,14 +1550,16 @@ class Broker:
                     return None
 
                 for instrument in candidates:
-                    response = client.get(
-                        f"/v3/accounts/{self.account}/pricing",
+                    response = _evidence_get(
+                        client, f"/v3/accounts/{self.account}/pricing", source="conversion",
                         params={
                             "instruments": instrument,
                             "includeHomeConversions": "true",
                         },
                     )
                     if response.status_code != 200:
+                        if _audit_retry_until.get() is not None and response.status_code not in (400, 404):
+                            return None
                         continue
                     payload = response.json()
                     conversions = payload.get("homeConversions")
@@ -1517,6 +1570,8 @@ class Broker:
                             continue
                         if str(conversion.get("currency") or "").upper() != source:
                             continue
+                        if isinstance(conversion.get("accountLoss"), bool):
+                            return None
                         try:
                             factor = float(conversion["accountLoss"])
                         except (KeyError, TypeError, ValueError, OverflowError):
@@ -1528,8 +1583,8 @@ class Broker:
                             )
                             return factor
                         return None
-        except Exception as exc:
-            print(f"[OANDA] Loss-side conversion unavailable: {exc}", flush=True)
+        except Exception:
+            print("[OANDA] Loss-side conversion unavailable", flush=True)
         return None
 
     def close_all_positions(self) -> None:

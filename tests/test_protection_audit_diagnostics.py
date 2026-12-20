@@ -4,10 +4,13 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+import httpx
 import pytest
 
 from app.broker import Broker
 from test_broker import DummyClient, DummyResponse, _configure_settings
+
+real_conversion = Broker.conversion_rate
 
 
 class AuditClient(DummyClient):
@@ -41,6 +44,118 @@ def audit_record(capsys):
     lines = capsys.readouterr().out.splitlines()
     return json.loads(next(line.split('] ', 1)[1] for line in lines
                            if line.startswith('[BROKER][PROTECTION-AUDIT] ')))
+
+
+@pytest.mark.parametrize("first", ["transport", 500, 502, 503, 504, 401, 403, 429, 200])
+def test_only_transient_exact_reads_are_retried(audited_broker, first, monkeypatch, capsys):
+    broker, recorded = audited_broker
+    broker._latch_entry_halt("protective-stop-audit-unavailable")
+    marker = broker._entry_halt_path.stat().st_mtime_ns
+    calls = []
+    def get(request):
+        calls.append((request.url.path, request.extensions["timeout"]["read"]))
+        if len(calls) == 1:
+            if first == "transport":
+                raise httpx.ReadError("private-account")
+            return httpx.Response(first, json={"error": "private-account"})
+        return httpx.Response(200, json={"trade": recorded["trade"]})
+    with httpx.Client(base_url=broker.base_url, transport=httpx.MockTransport(get)) as client:
+        result = broker._open_trade_protection_status(client, {"id": "2", "instrument": "AUD_USD"})
+    transient = first in ("transport", 500, 502, 503, 504)
+    assert result is (True if transient else None)
+    assert len(calls) == (2 if transient else 1)
+    if transient:
+        assert calls[1] == (calls[0][0], 0.75)
+    assert "private-account" not in capsys.readouterr().out
+    assert broker._entry_halt_path.stat().st_mtime_ns == marker
+    assert broker.entry_halt_reason == "protective-stop-audit-unavailable"
+
+
+def test_slow_detail_does_not_get_another_wait(audited_broker, monkeypatch):
+    broker, _ = audited_broker
+    calls = []
+    def fail(self, path, **kw):
+        calls.append(path)
+        raise httpx.ReadTimeout("slow")
+    monkeypatch.setattr(AuditClient, "get", fail)
+    monkeypatch.setattr("app.broker.time.monotonic", iter([20, 22]).__next__)
+    assert broker._open_trade_protection_status(broker._client(), {"id": "2"}) is None
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status,n", [(401, 1), (403, 1), (429, 1), (503, 2)])
+def test_pricing_denial_or_unresolved_failure_cannot_get_another_try(
+    audited_broker, monkeypatch, status, n
+):
+    broker, recorded = audited_broker
+    broker._account_currency = "AUD"
+    monkeypatch.setattr(Broker, "conversion_rate", real_conversion)
+    original = AuditClient.get
+    calls = []
+    def get(self, path, params=None):
+        if path.endswith("/pricing"):
+            calls.append(path)
+            return DummyResponse(status_code=status)
+        return original(self, path, params)
+    monkeypatch.setattr(AuditClient, "get", get)
+    assert broker.list_open_trades() is None
+    assert recorded["closed"] and broker.entry_halt_reason == "protective-stop-audit-unavailable"
+    assert len(calls) == n
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_recovered_read_still_checks_protection(audited_broker, monkeypatch, unsafe):
+    broker, recorded = audited_broker
+    if unsafe:
+        recorded["trade"]["stopLossOrder"] = None
+    original = AuditClient.get
+    calls = []
+    def get(self, path, params=None):
+        if path.endswith("/trades/2") and not calls:
+            calls.append(path)
+            raise httpx.ReadTimeout("temporary")
+        return original(self, path, params)
+    monkeypatch.setattr(AuditClient, "get", get)
+    assert (broker.list_open_trades() is None) is unsafe
+    assert recorded["closed"] is unsafe
+    assert broker.entry_halt_reason == ("unprotected-open-trade" if unsafe else None)
+
+
+@pytest.mark.parametrize("detail_fails,factor,ok", [
+    (False, "1.4375", True), (True, "1.4375", False), (False, True, False),
+    (False, "NaN", False), (False, "1.438", False),
+])
+def test_conversion_shares_one_retry_and_validates_fresh_factor(
+    audited_broker, monkeypatch, capsys, detail_fails, factor, ok
+):
+    broker, recorded = audited_broker
+    broker._account_currency = "AUD"
+    monkeypatch.setattr(Broker, "conversion_rate", real_conversion)
+    original = AuditClient.get
+    detail, pricing = [], []
+    def get(self, path, params=None):
+        if path.endswith("/trades/2") and detail_fails and not detail:
+            detail.append(path)
+            return DummyResponse(status_code=503)
+        if path.endswith("/pricing"):
+            pricing.append(params.copy())
+            if len(pricing) == 1:
+                raise httpx.ConnectError("private-account")
+            return DummyResponse(status_code=200, payload={"homeConversions": [
+                {"currency": "USD", "accountLoss": factor}]})
+        return original(self, path, params)
+    monkeypatch.setattr(AuditClient, "get", get)
+    assert (broker.list_open_trades() is not None) is ok
+    assert len(pricing) == (1 if detail_fails else 2)
+    assert pricing[0] == pricing[-1]
+    assert recorded["closed"] is not ok
+    # Independent sizing lookups must not inherit the audit retry policy.
+    pricing.clear()
+    broker._loss_conversion_cache.clear()
+    assert broker.conversion_rate("USD", "AUD") is None
+    assert len(pricing) == 1
+    output = capsys.readouterr().out
+    assert output.count("[BROKER][AUDIT-RETRY]") == 1 and "private-account" not in output
 
 
 def test_conversion_drift_has_specific_reason_and_keeps_cash_cap(audited_broker, monkeypatch, capsys):
