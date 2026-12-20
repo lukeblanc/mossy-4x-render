@@ -17,7 +17,7 @@ from pathlib import Path
 from app.broker import PRACTICE
 from app.config import settings
 from app.trade_transactions import read_full_close
-from src.account_reconciliation import number, timestamp
+from src.account_reconciliation import number, time_key, timestamp
 from src.cash_risk import configured_cash_risk_limit
 
 REASON = "protective-stop-audit-unavailable"
@@ -63,6 +63,49 @@ def _flat(client, account):
     return cursor
 
 
+def _verify_delayed_close(client, account, review, marker_ns, cursor, closed, order, now):
+    """A late closure needs positive evidence of the original stop through the fill."""
+    require(isinstance(review, dict) and review.get("marker_mtime_ns") == str(marker_ns)
+            and review.get("account_cursor") == cursor, "delayed-incident-mismatch")
+    closing = closed["_close_evidence"]["closing"]
+    fill_id = _id(closing["id"])
+    stop_id = _id(order["id"])
+    require(review.get("closing_transaction_id") == fill_id
+            and review.get("close_time_utc") == closing["time"]
+            and int(closed["id"]) < int(stop_id) < int(fill_id)
+            and len(closing["tradesClosed"]) == 1
+            and not closing.get("tradeOpened") and not closing.get("tradeReduced"),
+            "delayed-fill-mismatch")
+    marker_time = Decimal(marker_ns) / 1_000_000_000
+    end = time_key(closing["time"])
+    require(time_key(closed["openTime"]) <= time_key(order["createTime"]) <= marker_time
+            and 120 < end - marker_time <= 96 * 3600 and end <= time_key(now.isoformat()),
+            "delayed-timeline-mismatch")
+    require(not order.get("replacesOrderID") and not order.get("replacedByOrderID"),
+            "delayed-stop-replaced")
+    if order["state"] == "FILLED":
+        require(_id(order.get("fillingTransactionID")) == fill_id
+                and _id(closing.get("orderID")) == stop_id
+                and closing.get("reason") == order["type"] + "_ORDER"
+                and time_key(order["filledTime"]) == end
+                and not order.get("cancellingTransactionID") and not order.get("cancelledTime"),
+                "delayed-stop-fill-mismatch")
+        return
+    cancel_id = _id(order.get("cancellingTransactionID"))
+    require(int(fill_id) < int(cancel_id) <= int(cursor)
+            and _id(closing.get("orderID")) != stop_id
+            and not order.get("fillingTransactionID") and not order.get("filledTime")
+            and time_key(order["cancelledTime"]) == end, "delayed-stop-cancel-mismatch")
+    payload = _get(client, account, f"transactions/{cancel_id}")
+    cancel = payload.get("transaction", {})
+    require(str(payload.get("lastTransactionID")) == cursor
+            and cancel.get("accountID") == account and _id(cancel.get("id")) == cancel_id
+            and cancel.get("type") == "ORDER_CANCEL" and _id(cancel.get("orderID")) == stop_id
+            and cancel.get("reason") == "LINKED_TRADE_CLOSED"
+            and _id(cancel.get("batchID")) == _id(closing.get("batchID"))
+            and time_key(cancel["time"]) == end, "delayed-stop-cancellation-unverified")
+
+
 def recover_reviewed_incident(broker, journal_path, raw_request, *, now=None):
     """Run only in the single-threaded boot path with an explicit operator request."""
     if not raw_request:
@@ -103,20 +146,29 @@ def recover_reviewed_incident(broker, journal_path, raw_request, *, now=None):
             evidence = closed["_close_evidence"]
             closing_id = _id(evidence["closing"]["id"])
             require(int(closing_id) <= int(before), "close-cursor-conflict")
-            require(abs((timestamp(closed["closeTime"]) - incident).total_seconds()) <= 120,
-                    "close-does-not-match-incident")
-            order = _get(client, broker.account, f"orders/{stop_id}").get("order")
+            delayed = "reviewed_delayed_close" in request
+            if not delayed:
+                require(abs((timestamp(closed["closeTime"]) - incident).total_seconds()) <= 120,
+                        "close-does-not-match-incident")
+            order_detail = _get(client, broker.account, f"orders/{stop_id}")
+            order = order_detail.get("order")
             require(isinstance(order, dict) and str(order.get("id")) == stop_id
                     and str(order.get("tradeID")) == trade_id
                     and order.get("type") in {"STOP_LOSS", "GUARANTEED_STOP_LOSS"}
                     and order.get("state") in {"CANCELLED", "FILLED"}, "historical-stop-unverified")
             require(number(order.get("price")) > 0, "invalid-stop-price")
+            if delayed:
+                require(str(order_detail.get("lastTransactionID")) == before, "stop-cursor-conflict")
+                _verify_delayed_close(client, broker.account, request["reviewed_delayed_close"],
+                                      stat.st_mtime_ns, before, closed, order, now)
             # Read-only DB connection: recovery cannot manufacture reconciliation.
             with sqlite3.connect(Path(journal_path).resolve().as_uri() + "?mode=ro", uri=True) as db:
-                row = db.execute("SELECT instrument, units, entry_price, stop_loss_price, "
+                rows = db.execute("SELECT instrument, units, entry_price, stop_loss_price, "
                                  "exit_timestamp_utc, exit_price, realized_pnl_ccy, broker_confirmed, side "
-                                 "FROM trades WHERE trade_id=?", (trade_id,)).fetchone()
-            require(row is not None and row[0] == closed["instrument"] and row[7] == 1,
+                                 "FROM trades WHERE trade_id=? LIMIT 2", (trade_id,)).fetchall()
+            require(len(rows) == 1, "journal-close-unverified")
+            row = rows[0]
+            require(row[0] == closed["instrument"] and row[7] == 1,
                     "journal-close-unverified")
             require(row[8] == ("BUY" if number(closed["initialUnits"]) > 0 else "SELL"),
                     "journal-direction-mismatch")
@@ -140,7 +192,7 @@ def recover_reviewed_incident(broker, journal_path, raw_request, *, now=None):
                   "closing_transaction_id": closing_id, "last_transaction_id": before,
                   "incident_at_utc": incident.isoformat(), "verified_at_utc": now.isoformat(),
                   "journal_reconciled": True, "journal_exit_price_present": row[5] is not None,
-                  "flat_verified": True}
+                  "flat_verified": True, "reviewed_delayed_close": delayed}
         # Durable receipt first. An interrupted attempt remains blocked for review.
         with receipt.open("x", encoding="utf-8") as out:
             json.dump(result, out, sort_keys=True)

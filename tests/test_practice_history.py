@@ -148,6 +148,25 @@ def transport_for(rows, requests, bad_page=False, balance=None):
     return httpx.MockTransport(respond)
 
 
+def test_cost_observer_is_separate_from_ledger_and_cannot_break_it(
+    tmp_path, env, monkeypatch, capsys
+):
+    requests = []
+    ledger = sync_history(tmp_path, tmp_path / "missing", transport=transport_for(history(), requests),
+                          observe_costs=True)
+    output = capsys.readouterr().out
+    assert "[COST-REPLAY]" in output and "RESEARCH_ONLY" in output and ACCOUNT not in output
+    assert "cost-replay" not in str(ledger)
+    def broken(*args):
+        raise RuntimeError("private-account")
+    monkeypatch.setattr("src.cost_replay.cost_reports", broken)
+    refreshed = sync_history(tmp_path, tmp_path / "missing", transport=transport_for(history(), requests),
+                             observe_costs=True)
+    assert refreshed["closed"] == ledger["closed"]
+    assert capsys.readouterr().out.strip() == '[COST-REPLAY] {"status":"UNAVAILABLE"}'
+    assert [url.split("/")[-1] for _, url, _ in requests] == ["summary", "idrange", "summary"]
+
+
 def test_incremental_restart_idempotency_and_no_journal_write(tmp_path, env):
     requests = []
     absent_journal = tmp_path / "journal-must-not-be-created.sqlite"

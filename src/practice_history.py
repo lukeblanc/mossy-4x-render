@@ -279,7 +279,7 @@ def _seed(account_dir):
         return [json.loads(r[0]) for r in conn.execute("SELECT raw_json FROM broker_transactions")]
 
 
-def sync_history(data_dir, journal_path, *, transport=None):
+def sync_history(data_dir, journal_path, *, transport=None, observe_costs=False):
     """Capture a fixed broker cursor, fetch only missing IDs, commit all-or-nothing."""
     if os.getenv("MODE", "").lower() != "demo" or os.getenv("OANDA_ENV", "").lower() != "practice":
         raise EvidenceError("practice-demo-mode-required")
@@ -361,6 +361,14 @@ def sync_history(data_dir, journal_path, *, transport=None):
             _atomic(account_dir / "enriched-latest.json", _json({"schema": SCHEMA, "review_path": str(output / "review.json"),
                                                                "database_path": str(db), "generated_at_utc": now,
                                                                "last_transaction_id": str(cursor)}))
+            if observe_costs:
+                # Separate from the signed-off cohort, digest and tuning inputs.
+                try:
+                    from src.cost_replay import cost_reports
+                    for report in cost_reports(trades, now):
+                        print("[COST-REPLAY] " + _json(report), flush=True)
+                except Exception:
+                    print('[COST-REPLAY] {"status":"UNAVAILABLE"}', flush=True)
             return review
 
 
@@ -394,7 +402,7 @@ def _refresh_research_digest(data_dir, journal_path, review):
 
 def run_once(data_dir, journal_path):
     try:
-        review = sync_history(data_dir, journal_path)
+        review = sync_history(data_dir, journal_path, observe_costs=True)
         print("[PRACTICE-HISTORY] " + _json({k: review[k] for k in (
             "ledger_status", "last_transaction_id", "transaction_count", "new_transactions",
             "account_net_excluding_transfers_ccy", "closed", "journal_context_matches", "generated_at_utc")}), flush=True)

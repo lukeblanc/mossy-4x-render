@@ -74,6 +74,109 @@ def run(fixture):
     return recover_reviewed_incident(broker, db, json.dumps(request), now=now)
 
 
+@pytest.fixture
+def late(recovery):
+    broker, db, request, now, payloads, *_ = recovery
+    closing = payloads["transactions/idrange"]["transactions"][1]
+    end = (now - timedelta(minutes=30)).isoformat()
+    closing.update(time=end, batchID="104", orderID="104", reason="TAKE_PROFIT_ORDER")
+    with sqlite3.connect(db) as journal:
+        journal.execute("UPDATE trades SET exit_timestamp_utc=?", (end,))
+    order = payloads["orders/102"]["order"]
+    order.update(createTime=payloads["transactions/100"]["transaction"]["time"],
+                 cancellingTransactionID="106", cancelledTime=end)
+    payloads["transactions/106"] = {"lastTransactionID": "107", "transaction": {
+        "accountID": broker.account, "type": "ORDER_CANCEL", "orderID": "102",
+        "id": "106", "batchID": "104", "time": end, "reason": "LINKED_TRADE_CLOSED"}}
+    request["reviewed_delayed_close"] = {
+        "marker_mtime_ns": str(broker._entry_halt_path.stat().st_mtime_ns),
+        "account_cursor": "107", "closing_transaction_id": "105", "close_time_utc": end}
+    return recovery
+
+
+def as_stop_fill(late):
+    payloads = late[4]
+    order = payloads["orders/102"]["order"]
+    order.pop("cancellingTransactionID")
+    order.update(state="FILLED", filledTime=order.pop("cancelledTime"), fillingTransactionID="105")
+    closing = payloads["transactions/idrange"]["transactions"][1]
+    closing.update(orderID="102", reason="STOP_LOSS_ORDER")
+    closing["tradesClosed"][0].update(price="1.32085", realizedPL="-0.19")
+    with sqlite3.connect(late[1]) as journal:
+        journal.execute("UPDATE trades SET exit_price=1.32085, realized_pnl_ccy=-0.19")
+
+
+@pytest.mark.parametrize("filled", [False, True])
+def test_late_close_requires_explicit_review_and_exact_terminal_stop(late, filled):
+    broker, db, request, _, _, calls, risk = late
+    if filled:
+        as_stop_fill(late)
+    original = db.read_bytes(), risk.read_bytes()
+    review = request.pop("reviewed_delayed_close")
+    assert run(late)["reason"] == "close-does-not-match-incident"
+    assert broker.entry_halt_reason == REASON
+    request["reviewed_delayed_close"] = review
+    result = run(late)
+    assert result["status"] == "recovered" and result["reviewed_delayed_close"]
+    assert all(call.method == "GET" for call in calls)
+    assert not broker._entry_halt_path.exists()
+    assert (db.read_bytes(), risk.read_bytes()) == original
+    assert run(late)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("change", [
+    "marker_mtime_ns", "account_cursor", "closing_transaction_id", "close_time_utc",
+    "null", "too-old", "future", "open", "wrong-order", "replaced", "after-halt",
+    "user-cancel", "other-batch", "other-account", "wrong-cancel", "premature",
+    "duplicate", "wrong-stop-fill", "different-fill-order", "different-cursor",
+    "unbound", "stale", "contradictory", "wrong-time", "other-trade",
+])
+def test_invalid_late_recovery_keeps_halt_and_no_receipt(late, change):
+    broker, db, request, now, payloads, *_ = late
+    order = payloads["orders/102"]["order"]
+    cancel = payloads["transactions/106"]["transaction"]
+    closing = payloads["transactions/idrange"]["transactions"][1]
+    review = request["reviewed_delayed_close"]
+    if change in review: review[change] = "1"
+    if change == "null": request["reviewed_delayed_close"] = None
+    if change == "too-old":
+        then = now - timedelta(days=5)
+        os.utime(broker._entry_halt_path, (then.timestamp(), then.timestamp()))
+        review["marker_mtime_ns"] = str(broker._entry_halt_path.stat().st_mtime_ns)
+        request["incident_at_utc"] = then.isoformat()
+        payloads["transactions/100"]["transaction"]["time"] = order["createTime"] = then.isoformat()
+    if change == "future":
+        late = (*late[:3], now - timedelta(hours=1), *late[4:])
+        request["expires_at_utc"] = (now - timedelta(minutes=50)).isoformat()
+    if change == "open": payloads["openTrades"]["trades"] = [{"id": "999"}]
+    if change == "wrong-order": cancel["orderID"] = "103"
+    if change == "replaced": order["replacedByOrderID"] = "103"
+    if change == "after-halt": order["createTime"] = closing["time"]
+    if change == "user-cancel": cancel["reason"] = "CLIENT_REQUEST"
+    if change == "other-batch": cancel["batchID"] = "103"
+    if change == "other-account": cancel["accountID"] = "other"
+    if change == "wrong-cancel": cancel["id"] = "107"
+    if change == "premature": order["cancelledTime"] = order["createTime"]
+    if change == "duplicate":
+        with sqlite3.connect(db) as journal:
+            journal.execute("INSERT INTO trades SELECT * FROM trades")
+    if change == "wrong-stop-fill":
+        as_stop_fill(late)
+        order["fillingTransactionID"] = "104"
+    if change == "different-fill-order":
+        as_stop_fill(late)
+        closing["orderID"] = "103"
+    if change == "different-cursor": payloads["orders/102"]["lastTransactionID"] = "108"
+    if change == "unbound": closing.pop("batchID")
+    if change == "stale": payloads["transactions/106"]["lastTransactionID"] = "106"
+    if change == "contradictory": order["fillingTransactionID"] = "105"
+    if change == "wrong-time": cancel["time"] = now.isoformat()
+    if change == "other-trade": order["tradeID"] = "101"
+    assert run(late)["status"] == "blocked"
+    assert broker.entry_halt_reason == REASON and broker._entry_halt_path.exists()
+    assert not list(db.parent.glob("broker_entry_halt.recover*"))
+
+
 def test_reviewed_recovery_archives_exact_incident_and_preserves_risk_and_journal(recovery):
     broker, db, request, now, payloads, calls, risk = recovery
     original_db, original_risk = db.read_bytes(), risk.read_bytes()

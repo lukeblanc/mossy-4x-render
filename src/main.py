@@ -2087,6 +2087,9 @@ async def decision_cycle() -> None:
                 }
                 if result.get("verified_stop_risk_aud") is not None:
                     gating_flags["verified_stop_risk_aud"] = result["verified_stop_risk_aud"]
+                for field in ("pre_order_loss_factor", "submitted_at_utc"):
+                    if result.get(field) is not None:
+                        gating_flags[field] = result[field]
                 execution_quality = summarize_fill_execution(
                     result.get("response"),
                     side=evaluation.signal,

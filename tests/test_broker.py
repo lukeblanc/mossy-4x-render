@@ -196,6 +196,8 @@ def test_place_order_uses_absolute_tp_price_for_sell(monkeypatch):
     order = recorded["payload"]["order"]
     assert order["units"] == "-500"
     assert Decimal(result["verified_stop_risk_aud"]) == Decimal("0.5")
+    assert Decimal(result["pre_order_loss_factor"]) == Decimal("1")
+    assert result["submitted_at_utc"].endswith("+00:00")
     assert order["stopLossOnFill"]["distance"] == "0.00100"
     assert order["takeProfitOnFill"]["price"] == "1.19500"
     assert "distance" not in order["takeProfitOnFill"]
