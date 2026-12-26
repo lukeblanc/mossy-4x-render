@@ -94,6 +94,28 @@ Before approved recovery:
 5. After recovery, verify the audit/recovery log and halt field, journal consistency,
    intended sizing and confirmed broker stop before claiming entries are healthy
 
+### Read-only delayed close review
+
+For an approved review, use a short-lived private `MOSSY_PROTECTION_REVIEW`
+JSON object with `trade_id`, `stop_order_id`, `incident_at_utc`, `expires_at_utc`
+and the exact top-level `marker_mtime_ns` string from the latest AUDIT-MARKER.
+The same demo, expiry, marker, exposure, stop, journal and timeline checks
+apply as for delayed recovery. A nonempty review setting takes precedence
+over recovery, even when malformed or expired. The review path cannot
+write a receipt, archive the marker or release the halt.
+
+The private `[BROKER][PROTECTION-REVIEW]` log reports `review-only` with
+the exact fill ID, broker time, terminal stop state and last transaction ID
+only after validation. Check these against the incident before a separately
+authorized recovery. Clear the review setting after use. Never publish
+account details or a filled-in request.
+
+Both review and recovery read at most eight consecutive pages of up to
+1,000 IDs each from the opening fill through the initial flat-account cursor.
+Every ID must be present exactly once. Missing pages, drift, excessive ranges,
+partial reductions or conflicting fills keep the halt in place. Ordinary
+trade-detail lookups retain their single filtered range and request budget.
+
 ### Explicit incident recovery
 
 `MOSSY_PROTECTION_RECOVERY` is an optional operator-request JSON object containing

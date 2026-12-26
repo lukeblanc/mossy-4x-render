@@ -9,7 +9,7 @@ import pytest
 
 from app.broker import Broker, PRACTICE
 from app.config import settings
-from src.protection_recovery import REASON, recover_reviewed_incident
+from src.protection_recovery import REASON, recover_reviewed_incident, review_delayed_incident
 
 
 @pytest.fixture
@@ -54,7 +54,20 @@ def recovery(tmp_path, monkeypatch):
         assert req.method == "GET"  # Recovery can never create or close an order.
         assert req.url.host == "api-fxpractice.oanda.com"
         suffix = req.url.path.split(f"/accounts/{broker.account}/", 1)[1]
-        return httpx.Response(200, json=payloads[suffix])
+        payload = payloads[suffix]
+        if suffix == "transactions/idrange" and payload["transactions"]:
+            lo, hi = (int(req.url.params[k]) for k in ("from", "to"))
+            assert dict(req.url.params) == {"from": str(lo), "to": str(hi)}
+            entries = {int(tx["id"]): tx for tx in payload["transactions"]}
+            entries[102] = {"id": "102", "type": "STOP_LOSS_ORDER", "tradeID": "100",
+                            "accountID": broker.account, "price": "1.32083"}
+            for key, value in payloads.items():
+                if key.startswith("transactions/") and key != "transactions/100" and "transaction" in value:
+                    entries[int(value["transaction"]["id"])] = value["transaction"]
+            payload = dict(payload, transactions=[
+                entries.get(n, {"id": str(n), "type": "ORDER_CANCEL", "accountID": broker.account})
+                for n in range(lo, hi + 1)])
+        return httpx.Response(200, json=payload)
     monkeypatch.setattr(broker, "_client", lambda: httpx.Client(base_url=PRACTICE,
                         transport=httpx.MockTransport(handle)))
     dbpath = tmp_path / "journal.db"
@@ -266,3 +279,67 @@ def test_errors_cannot_leak_response_secrets(recovery, monkeypatch, capsys):
     assert run(recovery)["status"] == "blocked"
     output = capsys.readouterr().out
     assert "private-key" not in output and "private-account" not in output
+
+
+def review_request(fixture):
+    raw = fixture[2].copy()
+    raw["marker_mtime_ns"] = raw.pop("reviewed_delayed_close")["marker_mtime_ns"]
+    return json.dumps(raw)
+
+
+def test_long_gap_review_then_separate_verified_release(late, capsys):
+    broker, db, request, now, payloads, calls, risk = late
+    original = db.read_bytes(), risk.read_bytes(), broker._entry_halt_path.stat().st_mtime_ns
+    for payload in payloads.values():
+        payload["lastTransactionID"] = "1449"
+    closing = payloads["transactions/idrange"]["transactions"][1]
+    closing.update(id="1448", batchID="1447")
+    cancel = payloads.pop("transactions/106")
+    cancel["transaction"].update(id="1449", batchID="1447")
+    payloads["transactions/1449"] = cancel
+    payloads["orders/102"]["order"].update(cancellingTransactionID="1449")
+    preview = review_request(late)
+    result = review_delayed_incident(broker, db, preview, now=now)
+    assert result["status"] == "review-only" and result["reviewed_delayed_close"] is False
+    assert result["closing_transaction_id"] == "1448" and result["last_transaction_id"] == "1449"
+    assert result["close_time_utc"] == closing["time"] and result["close_reason"] == "TAKE_PROFIT_ORDER"
+    assert result["stop_verified"] and result["stop_state"] == "CANCELLED"
+    assert result["flat_verified"] and result["journal_reconciled"]
+    assert broker.account not in capsys.readouterr().out
+    assert broker.entry_halt_reason == REASON and not list(db.parent.glob("broker_entry_halt.recover*"))
+    assert (db.read_bytes(), risk.read_bytes(), broker._entry_halt_path.stat().st_mtime_ns) == original
+    assert recover_reviewed_incident(broker, db, preview, now=now)["status"] == "blocked"
+    assert run(late)["status"] == "blocked"  # Original approval points at a different fill.
+    assert broker.entry_halt_reason == REASON
+    request["reviewed_delayed_close"].update(account_cursor="1449", closing_transaction_id="1448")
+    assert run(late)["status"] == "recovered"
+    assert all(call.method == "GET" for call in calls)
+    assert len([call for call in calls if call.url.path.endswith("/idrange")]) == 6
+    assert (db.read_bytes(), risk.read_bytes()) == original[:2]
+    assert run(late)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("change", ["missing-marker", "marker", "expired", "cursor", "journal",
+                                    "stop", "unlinked", "open", "mixed-request", "live"])
+def test_review_failures_leave_halt_intact(late, change, capsys):
+    broker, db, request, now, payloads, calls, _ = late
+    raw = json.loads(review_request(late))
+    if change == "missing-marker": raw.pop("marker_mtime_ns")
+    if change == "marker": raw["marker_mtime_ns"] = str(int(raw["marker_mtime_ns"]) + 1)
+    if change == "expired": raw["expires_at_utc"] = now.isoformat()
+    if change == "cursor": payloads["transactions/idrange"]["lastTransactionID"] = "108"
+    if change == "journal":
+        with sqlite3.connect(db) as journal:
+            journal.execute("UPDATE trades SET broker_confirmed=0")
+    if change == "stop": payloads["orders/102"]["order"]["state"] = "PENDING"
+    if change == "unlinked": payloads["transactions/106"]["transaction"]["reason"] = "CLIENT_REQUEST"
+    if change == "open": payloads["pendingOrders"]["orders"] = [{"id": "private-order"}]
+    if change == "mixed-request": raw.update(request)
+    if change == "live": broker.mode = "live"
+    result = review_delayed_incident(broker, db, json.dumps(raw), now=now)
+    assert result["status"] == "blocked" and "close_time_utc" not in result
+    assert broker.entry_halt_reason == REASON and broker._entry_halt_path.exists()
+    assert not list(db.parent.glob("broker_entry_halt.recover*"))
+    assert "private-" not in capsys.readouterr().out
+    if change in {"missing-marker", "marker", "expired", "mixed-request", "live"}:
+        assert calls == []

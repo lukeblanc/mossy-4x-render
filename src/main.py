@@ -2404,8 +2404,13 @@ if __name__ == "__main__":
 
     # Explicit reviewed-incident recovery must precede status/scheduler threads.
     # Ordinary startup and clean broker polls never clear a retained safety halt.
-    from src.protection_recovery import recover_reviewed_incident
-    recover_reviewed_incident(broker, journal.path, os.getenv("MOSSY_PROTECTION_RECOVERY", ""))
+    from src.protection_recovery import recover_reviewed_incident, review_delayed_incident
+    review = os.getenv("MOSSY_PROTECTION_REVIEW", "")
+    if review:
+        # A review always takes precedence, including when it fails or has expired.
+        review_delayed_incident(broker, journal.path, review)
+    else:
+        recover_reviewed_incident(broker, journal.path, os.getenv("MOSSY_PROTECTION_RECOVERY", ""))
     launch_status_server_thread()
     try:
         asyncio.run(runner())
