@@ -19,7 +19,49 @@ def _time(value):
         return None
 
 
-def read_full_close(client, account, ticket):
+_PAGE_SIZE = 1000
+_MAX_REVIEW_PAGES = 8
+
+
+def _range_fills(client, account, opening, upper, expected_cursor):
+    """Require complete, cursor-stable history for a reviewed incident only."""
+    start = int(opening["id"])
+    if upper - start >= _PAGE_SIZE * _MAX_REVIEW_PAGES:
+        return None
+    fills = []
+    for lower in range(start, upper + 1, _PAGE_SIZE):
+        end = min(lower + _PAGE_SIZE - 1, upper)
+        params = {"from": str(lower), "to": str(end)}
+        if expected_cursor is None:
+            # Keep ordinary broker reads on their original single, filtered request.
+            params["type"] = "ORDER_FILL"
+        response = client.get(f"/v3/accounts/{account}/transactions/idrange", params=params)
+        if response.status_code != 200:
+            raise RuntimeError(f"closing transaction range unavailable: HTTP {response.status_code}")
+        payload = response.json()
+        rows = payload.get("transactions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) > end - lower + 1:
+            return None
+        if expected_cursor is None:
+            return rows
+        if str(payload.get("lastTransactionID")) != expected_cursor or len(rows) != end - lower + 1:
+            return None
+        remaining = {str(n) for n in range(lower, end + 1)}
+        for row in rows:
+            if not isinstance(row, dict) or row.get("accountID") != account or not row.get("type"):
+                return None
+            tx_id = str(row.get("id"))
+            if tx_id not in remaining or (tx_id == str(start) and row != opening):
+                return None
+            remaining.remove(tx_id)
+            if row["type"] == "ORDER_FILL":
+                fills.append(row)
+            elif "tradeReduced" in row or "tradesClosed" in row:
+                return None
+    return fills
+
+
+def read_full_close(client, account, ticket, *, expected_cursor=None):
     response = client.get(f"/v3/accounts/{account}/transactions/{ticket}")
     if response.status_code == 404:
         return None
@@ -40,14 +82,11 @@ def read_full_close(client, account, ticket):
     if (units is None or units == 0 or price is None or price <= 0 or opened_at is None
             or not instrument or not latest.isascii() or not latest.isdigit() or int(latest) < int(ticket)):
         return None
-    upper = min(int(latest), int(ticket) + 999)
-    response = client.get(f"/v3/accounts/{account}/transactions/idrange",
-                          params={"from": ticket, "to": str(upper), "type": "ORDER_FILL"})
-    if response.status_code != 200:
-        raise RuntimeError(f"closing transaction range unavailable: HTTP {response.status_code}")
-    payload = response.json()
-    transactions = payload.get("transactions") if isinstance(payload, dict) else None
-    if not isinstance(transactions, list) or len(transactions) > 1000:
+    if expected_cursor is not None and latest != expected_cursor:
+        return None
+    upper = int(latest) if expected_cursor is not None else min(int(latest), int(ticket) + _PAGE_SIZE - 1)
+    transactions = _range_fills(client, account, opening, upper, expected_cursor)
+    if transactions is None:
         return None
     matches = []
     seen = set()
@@ -60,6 +99,9 @@ def read_full_close(client, account, ticket):
             return None
         seen.add(tx_id)
         reduced = transaction.get("tradeReduced")
+        if expected_cursor is not None and "tradeReduced" in transaction and (
+                not isinstance(reduced, dict) or not reduced.get("tradeID")):
+            return None
         if isinstance(reduced, dict) and str(reduced.get("tradeID")) == ticket:
             # A partial-close history needs a separate cumulative reconciliation.
             return None
@@ -67,6 +109,8 @@ def read_full_close(client, account, ticket):
         if not isinstance(closed, list):
             return None
         for trade in closed:
+            if expected_cursor is not None and (not isinstance(trade, dict) or not trade.get("tradeID")):
+                return None
             if isinstance(trade, dict) and str(trade.get("tradeID")) == ticket:
                 matches.append((transaction, trade))
     if len(matches) != 1:
