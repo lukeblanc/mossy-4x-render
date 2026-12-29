@@ -2307,6 +2307,13 @@ async def runner() -> None:
             daemon=True,
         ).start()
         _start_demo_paper_lab()
+        # Optional ALGO observer. No broker, order callbacks or settings passed.
+        try:
+            from src.macro_calendar import monitor as macro_monitor
+            threading.Thread(target=macro_monitor, args=(DATA_DIR,),
+                             name="algo-macro-research", daemon=True).start()
+        except Exception:
+            print('[ALGO-MACRO] {"status":"UNAVAILABLE","execution_enabled":false}', flush=True)
     await heartbeat()
     await decision_cycle()
     while True:
