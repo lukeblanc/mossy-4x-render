@@ -199,13 +199,26 @@ def snapshot(observations, prices, revision, fingerprint, multiples, now, *, aud
 
 
 def monitor(observations, prices, revision, fingerprint, multiples):
+    first_stop_report = True
     while True:
+        cutoff = datetime.now(timezone.utc)
         try:
             report = snapshot(observations, prices, revision, fingerprint, multiples,
-                              datetime.now(timezone.utc))
+                              cutoff)
             print("[PAPER-LAB] " + json.dumps(report, separators=(",", ":"), allow_nan=False),
                   flush=True)
         except Exception as exc:
             # Newly provisioned databases can be absent until the first write.
             print(f"[PAPER-LAB] unavailable error={type(exc).__name__}", flush=True)
+        # Independent development report, isolated even if its module cannot load.
+        try:
+            from src.paper_stop_study import snapshots
+            reports = snapshots(observations, prices, revision, fingerprint, multiples, cutoff,
+                                previous=first_stop_report or cutoff.hour < 2)
+            for item in reports:
+                print("[PAPER-STOP] " + json.dumps(item, separators=(",", ":"), allow_nan=False),
+                      flush=True)
+            first_stop_report = False
+        except Exception as exc:
+            print(f"[PAPER-STOP] unavailable error={type(exc).__name__}", flush=True)
         time.sleep(300)
