@@ -32,9 +32,14 @@ class SegmentMetrics:
     wins: int
     losses: int
     win_rate: float
-    net_pnl: float
+    journal_gross_pnl: float
     expectancy: float
     profit_factor: float
+
+    @property
+    def net_pnl(self) -> float:
+        """Legacy Python access to the journal subtotal. Never serialise as net."""
+        return self.journal_gross_pnl
 
 
 @dataclass(frozen=True)
@@ -241,7 +246,7 @@ def _metrics(trades: list[dict[str, Any]]) -> SegmentMetrics:
         wins=len(wins),
         losses=len(losses),
         win_rate=len(wins) / total if total else 0.0,
-        net_pnl=sum(pnl),
+        journal_gross_pnl=sum(pnl),
         expectancy=sum(pnl) / total if total else 0.0,
         profit_factor=(
             gross_profit / gross_loss
@@ -334,8 +339,8 @@ def build_weekly_report(
     if unconfirmed:
         alerts.append(f"{unconfirmed} closed trade rows are not broker-confirmed")
 
-    best = max(by_instrument, key=lambda key: by_instrument[key].net_pnl) if by_instrument else None
-    worst = min(by_instrument, key=lambda key: by_instrument[key].net_pnl) if by_instrument else None
+    best = max(by_instrument, key=lambda key: by_instrument[key].journal_gross_pnl) if by_instrument else None
+    worst = min(by_instrument, key=lambda key: by_instrument[key].journal_gross_pnl) if by_instrument else None
     readiness_score, status = _readiness(total, alerts, journal_exists)
     modified = None
     if journal_exists:
@@ -371,7 +376,7 @@ def build_weekly_report(
 def _metric_line(label: str, value: SegmentMetrics) -> str:
     return (
         f"- **{label}:** trades={value.trades}, wins={value.wins}, losses={value.losses}, "
-        f"win rate={value.win_rate:.1%}, net={value.net_pnl:.2f}, "
+        f"win rate={value.win_rate:.1%}, journal_gross={value.journal_gross_pnl:.2f}, "
         f"expectancy={value.expectancy:.3f}, profit factor={value.profit_factor:.3f}"
     )
 
@@ -381,7 +386,7 @@ def attach_account_reconciliation(report: WeeklyOpsReport) -> WeeklyOpsReport:
     from src.account_reconciliation import collect_reconciliation, number, TOLERANCE, unavailable
     try:
         audit = collect_reconciliation(report.journal_path, report.week_start_utc, report.week_end_utc)
-        if audit.get("journal_trade_pl") is not None and abs(number(audit["journal_trade_pl"]) - number(report.total.net_pnl)) > TOLERANCE:
+        if audit.get("journal_trade_pl") is not None and abs(number(audit["journal_trade_pl"]) - number(report.total.journal_gross_pnl)) > TOLERANCE:
             audit["status"] = "UNVERIFIED"
             audit["journal_status"] = "UNVERIFIED"
             audit["reasons"] = sorted(set(audit["reasons"] + ["weekly-report-population-mismatch"]))
@@ -425,7 +430,7 @@ def render_markdown(report: WeeklyOpsReport) -> str:
         f"**Readiness score:** {report.readiness_score}/100",
         "",
         "## Journal trade results (not total account return)",
-        "These are broker-confirmed closed-trade P&L rows. Financing, fees and transfers are reconciled separately.",
+        "Journal figures use actual fills before separate charges. See account reconciliation for financing, commissions and fees.",
         _metric_line("All closed trades", report.total),
         f"- **Maximum reconstructed drawdown:** {report.max_drawdown:.2f}",
         f"- **Longest losing streak:** {report.longest_losing_streak}",
@@ -635,7 +640,7 @@ def generate_and_publish(now_utc: datetime | None = None) -> WeeklyOpsReport:
     _log_account_evidence(report.account_reconciliation or {"status": "UNVERIFIED"})
     print(
         f"[ALGO-REPORT] generated status={report.status} readiness={report.readiness_score} "
-        f"trades={report.total.trades} net={report.total.net_pnl:.2f} "
+        f"trades={report.total.trades} journal_gross={report.total.journal_gross_pnl:.2f} "
         f"pf={report.total.profit_factor:.3f} markdown={markdown_path} json={json_path} "
         f"github_published={str(published).lower()} "
         f"account_verification={(report.account_reconciliation or {}).get('status', 'UNVERIFIED')} "

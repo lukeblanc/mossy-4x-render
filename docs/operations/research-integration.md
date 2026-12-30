@@ -34,8 +34,27 @@ report. A failure of this optional module cannot interrupt accounting or trading
 Read `[RESEARCH_DIGEST]` for the aggregate join, cost results and blockers.
 Read `[RESEARCH_CANDIDATE]` for the twelve historical filter comparisons, matched
 to the digest generation time. These private log summaries contain no account
-IDs, credentials, individual trade IDs or balances. They are not published to
-the public monitoring bridge or GitHub.
+IDs, credentials, individual trade IDs or balances. The raw summaries stay private.
+
+## Learning review accounting
+
+The v1 learning bridge reads aggregate AUD results from the same completed
+practice digest. It checks the latest successful history and digest markers,
+account, cursor, worker revision, cohort and age. A new deployment needs a
+fresh successful sync. A failed, incomplete or mismatched sync clears published
+monetary results. The time in `evidence_generated_at_utc` is the history cutoff.
+
+The pair view takes the last 40 verified closes per pair. It can differ from
+the pooled last 80. Historical filters use the digest's broker-close 70/30
+split and omit comparisons with missing required features. This is retrospective
+evidence. Wins, losses, flat trades, expectancy, profit factor and drawdown use
+closed P/L after signed financing, commission and guaranteed fees.
+
+The separate adaptive inputs and journal-only shadow calculations are unchanged.
+New journal-only weekly and shadow JSON files use `journal_gross_pnl` in place
+of the old `net_pnl` and `net_profit` labels. Prior files were not rewritten.
+The bridge's `closed_net_pnl_aud` field keeps its existing name and now includes
+verified charges.
 
 ## Task handoffs
 

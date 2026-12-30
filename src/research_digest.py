@@ -25,6 +25,7 @@ from src.shadow_learner import (_Trade, _candidate_specs, _deployed_revision,
 SCHEMA = "mossy.research-digest.v1"
 PAIRS = ("AUD_USD", "GBP_USD")
 QUOTES = (*PAIRS, "EUR_USD", "XAU_USD")
+PAIR_WINDOW_SIZE = 40
 
 
 def _write(path, payload):
@@ -40,6 +41,16 @@ def _write(path, payload):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def learning_snapshot_id(report, fingerprint, cursor, tag, start):
+    """Bind private aggregate results to the verified practice snapshot and cohort.
+
+    The marker contains no account, transaction or individual trade identifiers.
+    It detects mixed files and accidental changes, not malicious modification.
+    """
+    inputs = [report, fingerprint, str(cursor), tag, timestamp(start).isoformat(), PAIRS]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def _metrics(samples):
@@ -77,12 +88,13 @@ def compare_after_cost(outcomes, rows, *, as_of):
                     or context.get("run_tag") != outcome.run_tag
                     or abs((timestamp(row["entry_timestamp_utc"]) - timestamp(outcome.entry_timestamp_utc)).total_seconds()) > .001
                     or abs((timestamp(row["close_timestamp_utc"]) - timestamp(outcome.exit_timestamp_utc)).total_seconds()) > 5
+                    or timestamp(outcome.exit_timestamp_utc) > as_of
                     or timestamp(row["close_timestamp_utc"]) > as_of
                     or abs(number(row["gross_pl"]) - number(outcome.realized_pnl_ccy)) > Decimal(".01")):
                 raise ValueError("unmatched")
             gross, net = number(row["gross_pl"]), number(row["closed_net_pl"])
             expected = gross + number(row["financing"]) - number(row["commission"]) - number(row["guaranteed_fee"])
-            if net != expected:
+            if net != expected or number(row["commission"]) < 0 or number(row["guaranteed_fee"]) < 0:
                 raise ValueError("cost-mismatch")
             indicators = json.loads(outcome.indicators_snapshot or "{}")
             if not isinstance(indicators, dict):
@@ -120,6 +132,10 @@ def compare_after_cost(outcomes, rows, *, as_of):
             "eligible_trades": len(outcomes), "matched_trades": len(matched), "omitted_trades": omitted,
             "basis": "after-cost exact broker/journal join; spread already included",
             "full": _metrics(matched), "recent_80": _metrics(matched[-80:]),
+            # Each pair has its own last 40. The pooled 80 may be very uneven.
+            "recent_by_pair": {pair: _metrics([s for s in matched
+                                             if s["feature"].instrument == pair][-PAIR_WINDOW_SIZE:])
+                               for pair in PAIRS},
             "early": _metrics(early), "later": _metrics(later), "candidates": candidates,
             "split": "70/30 chronological closed trades; retrospective, not untouched prospective validation"}
 
@@ -205,7 +221,9 @@ def publish_digest(data_dir, journal_path, history_review):
         if not imported:
             report["blockers"].insert(0, "catalogue-import-unverified")
         _write(root / "digest.json", report)
-        _write(root / "digest-status.json", {"status": "AVAILABLE", "generated_at_utc": now.isoformat()})
+        marker = learning_snapshot_id(report, fingerprint, history_review["last_transaction_id"], tag, start)
+        _write(root / "digest-status.json", {"status": "AVAILABLE", "generated_at_utc": now.isoformat(),
+                                             "learning_snapshot_id": marker})
         summary = {k: report[k] for k in ("schema", "status", "generated_at_utc", "history_generated_at_utc",
                    "worker_revision", "account_currency", "archive_closed_trades", "catalogue_import_verified",
                    "proposal_count", "validated_experiments", "promotion_allowed", "execution_enabled", "blockers", "next_work")}

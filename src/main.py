@@ -2259,7 +2259,7 @@ async def runner() -> None:
             f"[ALGO-REPORT][STARTUP] journal={report.journal_path} "
             f"window_start={report.week_start_utc} window_end={report.week_end_utc} "
             f"closed_trades={report.total.trades} wins={report.total.wins} losses={report.total.losses} "
-            f"net={report.total.net_pnl:.2f} expectancy={report.total.expectancy:.4f} "
+            f"journal_gross={report.total.journal_gross_pnl:.2f} expectancy={report.total.expectancy:.4f} "
             f"profit_factor={report.total.profit_factor} "
             f"open_journal_rows={report.open_trades} "
             f"cancelled_order_rows={report.cancelled_order_rows} duplicate_alias_rows={report.duplicate_alias_rows} "

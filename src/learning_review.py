@@ -12,13 +12,14 @@ from typing import Any, Mapping
 
 import httpx
 
-from src.learning_cohort import DEFAULT_LEARNING_RUN_TAG, load_clean_outcomes
+from src.learning_cohort import DEFAULT_LEARNING_RUN_TAG
+from src.learning_costs import read_learning_costs
+from src.research_digest import PAIR_WINDOW_SIZE
 from src.shadow_learner import CLEAN_COHORT_START_UTC
 
 
 SCHEMA_VERSION = "mossy.learning-review.v1"
 PAIR_WINDOW = "last_40_broker_confirmed_closed"
-PAIR_WINDOW_SIZE = 40
 REGISTRY_VERSION = "mossy-shadow-registry.v1"
 DEFINITION_VERSION = "shadow-filter.v1"
 UNKNOWN_EVIDENCE_TIME = "1970-01-01T00:00:00+00:00"
@@ -218,80 +219,22 @@ def _journal_available(path: Path) -> bool:
         return False
 
 
-def _pair_metrics(
-    db_path: Path,
-    instrument: str,
-    *,
-    journal_ok: bool,
-    as_of_utc: datetime,
-    cohort_run_tag: str,
-    cohort_start_utc: str,
-) -> dict[str, Any]:
-    outcomes = []
-    if journal_ok:
-        outcomes = load_clean_outcomes(
-            db_path,
-            instruments=(instrument,),
-            run_tag=cohort_run_tag,
-            entry_start_utc=cohort_start_utc,
-            as_of_utc=as_of_utc,
-            limit=PAIR_WINDOW_SIZE,
-            descending=True,
-        )
-    # The loader returns newest first for a bounded query. Drawdown must be
-    # calculated in the order the outcomes became knowable.
-    pnl = [outcome.realized_pnl_ccy for outcome in reversed(outcomes)]
-    wins = sum(value > 0 for value in pnl)
-    losses = sum(value < 0 for value in pnl)
-    flat = len(pnl) - wins - losses
-    if not pnl:
-        return {
-            "instrument": instrument,
-            "window": PAIR_WINDOW,
-            "sample_count": 0,
-            "wins": 0,
-            "losses": 0,
-            "flat": 0,
-            "win_rate": None,
-            "closed_net_pnl_aud": None,
-            "expectancy_aud": None,
-            "profit_factor": None,
-            "profit_factor_state": "no_sample",
-            "max_drawdown_aud": None,
-            "evidence_status": "no_sample",
-        }
-
-    gross_profit = sum(value for value in pnl if value > 0)
-    gross_loss = abs(sum(value for value in pnl if value < 0))
-    if gross_loss == 0:
-        profit_factor = None
-        profit_factor_state = "no_losses"
-    else:
-        profit_factor = gross_profit / gross_loss
-        profit_factor_state = "finite"
-    running = 0.0
-    peak = 0.0
-    max_drawdown = 0.0
-    for value in pnl:
-        running += value
-        peak = max(peak, running)
-        max_drawdown = max(max_drawdown, peak - running)
-    net = sum(pnl)
+def _pair_metrics(instrument: str, row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project a verified after-cost block onto the existing bridge schema."""
+    metrics, valid, _ = _shadow_metrics(row)
+    count = metrics.pop("trades")
+    wins = row["wins"] if valid and row else 0
+    losses = row["losses"] if valid and row else 0
     return {
         "instrument": instrument,
         "window": PAIR_WINDOW,
-        "sample_count": len(pnl),
+        "sample_count": count,
         "wins": wins,
         "losses": losses,
-        "flat": flat,
-        "win_rate": wins / len(pnl),
-        "closed_net_pnl_aud": net,
-        "expectancy_aud": net / len(pnl),
-        "profit_factor": profit_factor,
-        "profit_factor_state": profit_factor_state,
-        "max_drawdown_aud": max_drawdown,
+        "flat": count - wins - losses,
+        **metrics,
         "evidence_status": (
-            "sufficient" if len(pnl) == PAIR_WINDOW_SIZE else "small_sample"
+            "no_sample" if not count else "sufficient" if count == PAIR_WINDOW_SIZE else "small_sample"
         ),
     }
 
@@ -322,7 +265,7 @@ def _shadow_metrics(value: object) -> tuple[dict[str, Any], bool, float]:
         return _empty_metrics(), True, 0.0
 
     win_rate = _finite(value.get("win_rate"))
-    net = _finite(value.get("net_profit"))
+    net = _finite(value.get("net_pl_aud"))
     expectancy = _finite(value.get("expectancy"))
     drawdown = _finite(value.get("max_drawdown"))
     reported_pf = _finite(value.get("profit_factor"))
@@ -359,16 +302,6 @@ def _shadow_metrics(value: object) -> tuple[dict[str, Any], bool, float]:
         True,
         comparable_pf,
     )
-
-
-def _load_shadow_report(path: Path) -> tuple[dict[str, Any] | None, bool]:
-    try:
-        if not path.is_file() or path.stat().st_size > 2_000_000:
-            return None, False
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None, False
-    return (dict(payload), True) if isinstance(payload, Mapping) else (None, False)
 
 
 def _candidate_result(
@@ -713,7 +646,8 @@ def build_learning_review(
 ) -> dict[str, Any]:
     """Build a read-only, aggregate-only review of Mossy's learning evidence.
 
-    No broker calls or trading actions occur here. Malformed or missing inputs
+    The legacy shadow_report_path argument is ignored. Its journal figures
+    cannot establish after-cost returns. Malformed or missing inputs
     produce explicit unavailable/collecting states rather than inferred facts.
     """
 
@@ -723,11 +657,6 @@ def build_learning_review(
     timestamp = timestamp.astimezone(timezone.utc)
     revision = _safe_revision(source_revision)
     journal_path = Path(db_path)
-    report_path = (
-        Path(shadow_report_path)
-        if shadow_report_path is not None
-        else journal_path.parent / "shadow_learning_report.json"
-    )
     journal_ok = _journal_available(journal_path)
 
     adaptive_on = (
@@ -802,21 +731,15 @@ def build_learning_review(
     if expected_cohort_start is None:
         journal_ok = False
 
-    pair_performance = [
-        _pair_metrics(
-            journal_path,
-            instrument,
-            journal_ok=journal_ok,
-            as_of_utc=timestamp,
-            cohort_run_tag=expected_run_tag,
-            cohort_start_utc=(
-                _iso(expected_cohort_start)
-                if expected_cohort_start is not None
-                else adaptive_window_start_raw
-            ),
+    # A journal close is gross. Never use the tuner's raw shadow JSON for
+    # money, gate comparisons or rankings, even if its counts happen to match.
+    evidence = None
+    if journal_ok and expected_cohort_start is not None:
+        evidence = read_learning_costs(
+            journal_path, timestamp, expected_run_tag, expected_cohort_start.isoformat()
         )
-        for instrument in INSTRUMENTS
-    ]
+    report = evidence if shadow_on else None
+    report_ok = report is not None
     adaptive = _adaptive_status(
         adaptive_snapshot,
         enabled=adaptive_on,
@@ -829,8 +752,7 @@ def build_learning_review(
     }
     observation_capture = _observation_capture(observation_snapshot)
 
-    report, report_ok = _load_shadow_report(report_path) if shadow_on else (None, False)
-    generated_at = None if report is None else _utc(report.get("generated_utc"))
+    generated_at = None if evidence is None else _utc(evidence.get("generated_utc"))
     max_age = shadow_max_age_seconds
     if max_age is None:
         interval = _finite(os.getenv("SHADOW_INTERVAL_SECONDS", "3600")) or 3600.0
@@ -848,7 +770,7 @@ def build_learning_review(
     assert cohort_start is not None
 
     report_revision_raw = (
-        None if report is None else report.get("evidence_revision")
+        None if evidence is None else evidence.get("evidence_revision")
     )
     # Evidence provenance is explicit. Missing/invalid legacy provenance,
     # unknown runtime provenance, and mismatches all fail closed; never relabel
@@ -881,6 +803,14 @@ def build_learning_review(
             or reported_cohort_start != expected_cohort_start
         )
     )
+    # Pair statistics remain useful when the shadow component is switched
+    # off. They still require verified evidence from this exact revision.
+    pair_rows = {}
+    if (evidence and revision != "unknown" and evidence.get("evidence_revision") == revision
+            and not cohort_lineage_mismatch and not evidence_stale):
+        pair_rows = evidence.get("pairs", {})
+    pair_performance = [_pair_metrics(pair, pair_rows.get(pair)) for pair in INSTRUMENTS]
+
     total_clean = _safe_int(None if report is None else report.get("total_clean_trades"), 0)
     train_trades = _safe_int(None if report is None else report.get("train_trades"), 0)
     validation_trades = _safe_int(
@@ -1035,6 +965,12 @@ def build_learning_review(
                 )
             )
             next_action = "none"
+
+    # A degraded readiness flag alone does not remove numbers cached by the
+    # bridge. Withhold the values themselves when provenance is unavailable.
+    if not journal_ok or not report_ok or revision_mismatch or evidence_stale:
+        baseline = _empty_metrics()
+        known_candidates = []
 
     promotion_protocol_pending = any(
         "promotion_protocol_not_implemented" in candidate["failed_gates"]
