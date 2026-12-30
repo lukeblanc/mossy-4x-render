@@ -14,6 +14,7 @@ from src.learning_review import (
     validate_learning_review,
 )
 from src.trade_journal import TradeJournal
+from test_learning_costs import publish_test_costs
 
 
 @pytest.fixture
@@ -66,7 +67,7 @@ def _metrics(
     expectancy: float,
     profit_factor: float,
     drawdown: float,
-    net_profit: float | None = None,
+    net_pl_aud: float | None = None,
     wins: int | None = None,
     losses: int | None = None,
 ) -> dict:
@@ -77,8 +78,8 @@ def _metrics(
         "wins": selected_wins,
         "losses": selected_losses,
         "win_rate": selected_wins / trades if trades else 0.0,
-        "net_profit": (
-            net_profit if net_profit is not None else expectancy * trades
+        "net_pl_aud": (
+            net_pl_aud if net_pl_aud is not None else expectancy * trades
         ),
         "expectancy": expectancy,
         "profit_factor": profit_factor,
@@ -136,8 +137,9 @@ def _shadow_report(
     }
 
 
-def _write_report(path, payload: dict) -> None:
-    path.write_text(json.dumps(payload), encoding="utf-8")
+def _gate_inputs(monkeypatch, payload: dict) -> None:
+    """Isolate the policy gates. Ledger and digest checks run in test_learning_costs."""
+    monkeypatch.setattr(learning_review, "read_learning_costs", lambda *_: payload)
 
 
 def _observation_snapshot(**overrides) -> dict:
@@ -153,7 +155,7 @@ def _observation_snapshot(**overrides) -> dict:
     return snapshot
 
 
-def test_pair_metrics_use_only_latest_40_clean_broker_confirmed_rows(tmp_path):
+def test_pair_metrics_use_only_latest_40_clean_broker_confirmed_rows(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     journal = TradeJournal(db_path)
     start = datetime(2026, 9, 1, tzinfo=timezone.utc)
@@ -209,9 +211,9 @@ def test_pair_metrics_use_only_latest_40_clean_broker_confirmed_rows(tmp_path):
             ),
         )
 
+    publish_test_costs(tmp_path, db_path, start + timedelta(days=1), monkeypatch)
     review = build_learning_review(
         db_path,
-        shadow_report_path=tmp_path / "missing-report.json",
         adaptive_snapshot={"session_closed_trades": 40, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=start + timedelta(days=1),
@@ -240,7 +242,7 @@ def test_pair_metrics_use_only_latest_40_clean_broker_confirmed_rows(tmp_path):
     assert "broker-redacted" not in json.dumps(review)
 
 
-def test_pair_metrics_stop_at_review_observation_time(tmp_path):
+def test_pair_metrics_stop_at_review_observation_time(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     journal = TradeJournal(db_path)
     observed = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
@@ -259,9 +261,9 @@ def test_pair_metrics_stop_at_review_observation_time(tmp_path):
         exit_at=observed + timedelta(minutes=5),
     )
 
+    publish_test_costs(tmp_path, db_path, observed, monkeypatch)
     review = build_learning_review(
         db_path,
-        shadow_report_path=tmp_path / "missing.json",
         source_revision="abc1234",
         observed_at=observed,
     )
@@ -271,7 +273,7 @@ def test_pair_metrics_stop_at_review_observation_time(tmp_path):
     assert aud["closed_net_pnl_aud"] == 1.0
 
 
-def test_pair_metrics_share_adaptive_run_tag_and_entry_cohort(tmp_path):
+def test_pair_metrics_share_adaptive_run_tag_and_entry_cohort(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     journal = TradeJournal(db_path)
     cohort_start = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
@@ -306,9 +308,10 @@ def test_pair_metrics_share_adaptive_run_tag_and_entry_cohort(tmp_path):
         run_tag="CUSTOM_RUN",
     )
 
+    publish_test_costs(tmp_path, db_path, observed, monkeypatch,
+                       tag="CUSTOM_RUN", start=cohort_start.isoformat())
     review = build_learning_review(
         db_path,
-        shadow_report_path=tmp_path / "missing.json",
         adaptive_snapshot={
             "filter_run_tag": "CUSTOM_RUN",
             "filter_window_start_utc": cohort_start.isoformat(),
@@ -342,7 +345,6 @@ def test_journal_missing_learning_chronology_column_is_unavailable(tmp_path):
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=tmp_path / "missing.json",
         source_revision="abc1234",
     )
 
@@ -352,19 +354,14 @@ def test_journal_missing_learning_chronology_column_is_unavailable(tmp_path):
     assert all(item["sample_count"] == 0 for item in review["pair_performance"])
 
 
-def test_executed_trade_subset_evidence_cannot_request_luke_review(tmp_path):
+def test_executed_trade_subset_evidence_cannot_request_luke_review(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
     now = datetime(2026, 9, 27, 6, 0, tzinfo=timezone.utc)
-    report_path = tmp_path / "shadow_learning_report.json"
-    _write_report(
-        report_path,
-        _shadow_report(now, evidence_revision="b304a03d"),
-    )
+    _gate_inputs(monkeypatch, _shadow_report(now, evidence_revision="b304a03d"))
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={
             "session_closed_trades": 80,
             "risk_multiplier": 0.75,
@@ -420,7 +417,7 @@ def test_executed_trade_subset_evidence_cannot_request_luke_review(tmp_path):
     assert validate_learning_review(review) is True
 
 
-def test_prospective_evidence_needs_all_statistical_and_governance_gates(tmp_path):
+def test_prospective_evidence_needs_all_statistical_and_governance_gates(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
     now = datetime(2026, 9, 27, 6, 0, tzinfo=timezone.utc)
@@ -461,12 +458,10 @@ def test_prospective_evidence_needs_all_statistical_and_governance_gates(tmp_pat
         drawdown=8.0,
     )
     report["candidates"][0]["validation_coverage"] = 1.0
-    report_path = tmp_path / "prospective.json"
-    _write_report(report_path, report)
+    _gate_inputs(monkeypatch, report)
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         observation_snapshot=_observation_snapshot(),
         source_revision="b304a03d",
@@ -491,7 +486,7 @@ def test_prospective_evidence_needs_all_statistical_and_governance_gates(tmp_pat
 
 @pytest.mark.parametrize("evidence_revision", [None, "unknown", "deadbee"])
 def test_missing_unknown_or_mismatched_evidence_revision_fails_closed(
-    tmp_path, evidence_revision
+    tmp_path, monkeypatch, evidence_revision
 ):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
@@ -501,12 +496,10 @@ def test_missing_unknown_or_mismatched_evidence_revision_fails_closed(
         report.pop("evidence_revision")
     else:
         report["evidence_revision"] = evidence_revision
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, report)
+    _gate_inputs(monkeypatch, report)
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=now,
@@ -525,7 +518,7 @@ def test_missing_unknown_or_mismatched_evidence_revision_fails_closed(
 
 
 @pytest.mark.parametrize("cohort_run_tag", [None, "LEGACY"])
-def test_missing_or_wrong_shadow_run_tag_fails_closed(tmp_path, cohort_run_tag):
+def test_missing_or_wrong_shadow_run_tag_fails_closed(tmp_path, monkeypatch, cohort_run_tag):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
     now = datetime(2026, 9, 27, 6, 0, tzinfo=timezone.utc)
@@ -534,12 +527,10 @@ def test_missing_or_wrong_shadow_run_tag_fails_closed(tmp_path, cohort_run_tag):
         report.pop("cohort_run_tag")
     else:
         report["cohort_run_tag"] = cohort_run_tag
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, report)
+    _gate_inputs(monkeypatch, report)
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=now,
@@ -562,13 +553,11 @@ def test_shadow_lineage_follows_adaptive_snapshot_not_separate_shadow_env(
     report = _shadow_report(now)
     report["cohort_run_tag"] = "CUSTOM_RUN"
     report["cohort_start_utc"] = cohort_start.isoformat()
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, report)
+    _gate_inputs(monkeypatch, report)
     monkeypatch.setenv("SHADOW_RUN_TAG", "WRONG_AND_IGNORED")
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={
             "filter_run_tag": "CUSTOM_RUN",
             "filter_window_start_utc": cohort_start.isoformat(),
@@ -590,7 +579,7 @@ def test_shadow_lineage_follows_adaptive_snapshot_not_separate_shadow_env(
     [None, "not-a-timestamp", "2026-07-14T12:47:00+00:00"],
 )
 def test_missing_invalid_or_mismatched_shadow_cohort_start_fails_closed(
-    tmp_path, cohort_start
+    tmp_path, monkeypatch, cohort_start
 ):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
@@ -600,12 +589,10 @@ def test_missing_invalid_or_mismatched_shadow_cohort_start_fails_closed(
         report.pop("cohort_start_utc")
     else:
         report["cohort_start_utc"] = cohort_start
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, report)
+    _gate_inputs(monkeypatch, report)
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=now,
@@ -622,7 +609,7 @@ def test_missing_invalid_or_mismatched_shadow_cohort_start_fails_closed(
     [None, ["GBP_USD", "AUD_USD"], ["AUD_USD"], ["AUD_USD", "XAU_USD"]],
 )
 def test_missing_or_wrong_shadow_instrument_lineage_fails_closed(
-    tmp_path, instruments
+    tmp_path, monkeypatch, instruments
 ):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
@@ -632,12 +619,10 @@ def test_missing_or_wrong_shadow_instrument_lineage_fails_closed(
         report.pop("instruments")
     else:
         report["instruments"] = instruments
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, report)
+    _gate_inputs(monkeypatch, report)
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=now,
@@ -649,7 +634,7 @@ def test_missing_or_wrong_shadow_instrument_lineage_fails_closed(
     ]
 
 
-def test_small_candidate_sample_reports_collecting_with_fixed_reasons(tmp_path):
+def test_small_candidate_sample_reports_collecting_with_fixed_reasons(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
     now = datetime(2026, 9, 27, 6, 0, tzinfo=timezone.utc)
@@ -663,12 +648,10 @@ def test_small_candidate_sample_reports_collecting_with_fixed_reasons(tmp_path):
         ),
         "validation_coverage": 0.25,
     }
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, _shadow_report(now, [candidate]))
+    _gate_inputs(monkeypatch, _shadow_report(now, [candidate]))
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 5, "risk_multiplier": 0.85},
         source_revision="abc1234",
         observed_at=now,
@@ -692,7 +675,6 @@ def test_adaptive_negative_expectancy_reason_is_preserved(tmp_path):
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=tmp_path / "missing.json",
         adaptive_snapshot={
             "session_closed_trades": 40,
             "risk_multiplier": 0.65,
@@ -715,7 +697,6 @@ def test_adaptive_low_win_rate_reason_is_preserved(tmp_path):
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=tmp_path / "missing.json",
         adaptive_snapshot={
             "session_closed_trades": 40,
             "risk_multiplier": 0.8,
@@ -814,7 +795,7 @@ def test_missing_or_invalid_observation_capture_fails_closed(tmp_path, snapshot)
 def test_missing_or_corrupt_shadow_evidence_is_unavailable(tmp_path, report_contents):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
-    report_path = tmp_path / "shadow.json"
+    report_path = tmp_path / "shadow_learning_report.json"
     if report_contents is not None:
         report_path.write_text(report_contents, encoding="utf-8")
 
@@ -834,16 +815,14 @@ def test_missing_or_corrupt_shadow_evidence_is_unavailable(tmp_path, report_cont
     assert validate_learning_review(review) is True
 
 
-def test_missing_or_corrupt_journal_never_invents_pair_results(tmp_path):
+def test_missing_or_corrupt_journal_never_invents_pair_results(tmp_path, monkeypatch):
     corrupt = tmp_path / "trade_journal.db"
     corrupt.write_text("not sqlite", encoding="utf-8")
     now = datetime(2026, 9, 27, 6, 0, tzinfo=timezone.utc)
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, _shadow_report(now))
+    _gate_inputs(monkeypatch, _shadow_report(now))
 
     review = build_learning_review(
         corrupt,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=now,
@@ -859,7 +838,7 @@ def test_missing_or_corrupt_journal_never_invents_pair_results(tmp_path):
     assert readiness["reason_codes"] == ["journal_unavailable"]
 
 
-def test_unregistered_candidate_is_not_relayed(tmp_path):
+def test_unregistered_candidate_is_not_relayed(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
     now = datetime(2026, 9, 27, 6, 0, tzinfo=timezone.utc)
@@ -873,12 +852,10 @@ def test_unregistered_candidate_is_not_relayed(tmp_path):
         ),
         "validation_coverage": 1.0,
     }
-    report_path = tmp_path / "shadow.json"
-    _write_report(report_path, _shadow_report(now, [unknown]))
+    _gate_inputs(monkeypatch, _shadow_report(now, [unknown]))
 
     review = build_learning_review(
         db_path,
-        shadow_report_path=report_path,
         adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
         source_revision="abc1234",
         observed_at=now,
@@ -890,16 +867,14 @@ def test_unregistered_candidate_is_not_relayed(tmp_path):
     assert review["challenger_review"]["readiness"]["state"] == "unavailable"
 
 
-def test_stale_and_future_shadow_evidence_never_becomes_ready(tmp_path):
+def test_stale_and_future_shadow_evidence_never_becomes_ready(tmp_path, monkeypatch):
     db_path = tmp_path / "trade_journal.db"
     TradeJournal(db_path)
     now = datetime(2026, 9, 27, 12, 0, tzinfo=timezone.utc)
     for generated in (now - timedelta(hours=3), now + timedelta(minutes=10)):
-        report_path = tmp_path / f"shadow-{generated.minute}.json"
-        _write_report(report_path, _shadow_report(generated))
+        _gate_inputs(monkeypatch, _shadow_report(generated))
         review = build_learning_review(
             db_path,
-            shadow_report_path=report_path,
             adaptive_snapshot={"session_closed_trades": 80, "risk_multiplier": 0.8},
             source_revision="abc1234",
             observed_at=now,
@@ -908,7 +883,8 @@ def test_stale_and_future_shadow_evidence_never_becomes_ready(tmp_path):
 
         assert review["learning_status"]["shadow_learning"]["state"] == "stale"
         assert review["challenger_review"]["readiness"]["state"] == "stale_evidence"
-        assert review["challenger_review"]["candidates"][0]["status"] == "stale"
+        assert review["challenger_review"]["candidates"] == []
+        assert review["challenger_review"]["baseline_validation"]["closed_net_pnl_aud"] is None
 
 
 def test_validation_rejects_unknown_or_sensitive_fields(tmp_path):

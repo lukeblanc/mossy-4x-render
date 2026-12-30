@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -55,7 +56,8 @@ def test_weekly_report_calculates_verified_performance(tmp_path) -> None:
     assert report.total.trades == 3
     assert report.total.wins == 2
     assert report.total.losses == 1
-    assert report.total.net_pnl == 2.5
+    assert report.total.journal_gross_pnl == 2.5
+    assert "journal_gross=2.50" in render_markdown(report)
     assert report.total.profit_factor == 3.5
     assert report.best_instrument == "GBP_USD"
     assert report.worst_instrument == "AUD_USD"
@@ -92,6 +94,8 @@ def test_report_saves_markdown_json_and_latest(tmp_path) -> None:
 
     assert markdown_path.exists()
     assert json_path.exists()
+    totals = json.loads(json_path.read_text())["total"]
+    assert "net_pnl" not in totals and "journal_gross_pnl" in totals
     assert latest_path.exists()
     markdown = render_markdown(report)
     assert "Mossy 4X Weekly ALGO Operations Report" in markdown

@@ -27,7 +27,7 @@ class ShadowMetrics:
     wins: int
     losses: int
     win_rate: float
-    net_profit: float
+    journal_gross_pnl: float
     expectancy: float
     profit_factor: float
     max_drawdown: float
@@ -196,7 +196,7 @@ def _metrics(trades: Iterable[_Trade]) -> ShadowMetrics:
         wins=len(wins),
         losses=len(losses),
         win_rate=len(wins) / count if count else 0.0,
-        net_profit=sum(pnl),
+        journal_gross_pnl=sum(pnl),
         expectancy=sum(pnl) / count if count else 0.0,
         profit_factor=profit_factor,
         max_drawdown=drawdown,
@@ -386,7 +386,7 @@ def run_shadow_analysis(
 
     baseline_metrics = report.baseline.validation
     print(
-        f"[SHADOW] clean_trades={report.total_clean_trades} train={report.train_trades} "
+        f"[SHADOW] basis=journal_before_charges clean_trades={report.total_clean_trades} train={report.train_trades} "
         f"validation={report.validation_trades} baseline_expectancy={baseline_metrics.expectancy:.3f} "
         f"baseline_pf={baseline_metrics.profit_factor:.3f} baseline_dd={baseline_metrics.max_drawdown:.2f} "
         f"recommendation={report.recommendation or 'none'} auto_apply=false "
@@ -400,7 +400,7 @@ def run_shadow_analysis(
             if candidate.name == report.recommendation
         )
         print(
-            f"[SHADOW][CHALLENGER] name={leading_candidate.name} "
+            f"[SHADOW][CHALLENGER] basis=journal_before_charges name={leading_candidate.name} "
             f"validation_n={leading_candidate.validation.trades} "
             f"expectancy={leading_candidate.validation.expectancy:.3f} "
             f"pf={leading_candidate.validation.profit_factor:.3f} "

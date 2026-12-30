@@ -94,6 +94,8 @@ def test_shadow_uses_only_clean_confirmed_current_pair_cohort(tmp_path, monkeypa
     assert report.auto_apply is False
     saved = json.loads(output.read_text(encoding="utf-8"))
     assert saved["total_clean_trades"] == 1
+    assert "net_profit" not in json.dumps(saved)
+    assert "journal_gross_pnl" in saved["baseline"]["train"]
     assert saved["evidence_revision"] == "a" * 40
     assert saved["cohort_run_tag"] == "MINI_RUN"
     assert saved["auto_apply"] is False
